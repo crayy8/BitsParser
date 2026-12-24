@@ -15,9 +15,15 @@ Work happens on `master`. Upstream is
 - **Newer ESE databases.** From ESE format 0x620 revision 0x122 (Windows 11
   24H2, Server 2025), the upper 4 bits of a page header's tag count are reserved,
   and `ese/ese.py` masks them. It also handles tables with no long-value tree.
-- **XP job delimiter.** `requirements.txt` pins
+- **`qmgr0.dat` from Windows 8.1 on.** These files, which Windows used until
+  Windows 10 version 1709 replaced them with `qmgr.db`, have 8 more bytes in
+  front of the signature. Upstream does not recognize them.
+- **XP and Server 2003 job delimiters.** `requirements.txt` pins
   [ANSSI-FR/bits_parser](https://github.com/ANSSI-FR/bits_parser) to a commit
-  that has the XP job delimiter the PyPI release lacks.
+  that has the Server 2003 (NT 5.2) job delimiter the PyPI release lacks.
+  `BitsParser.py` adds the XP (NT 5.1) one. Without it, XP jobs have no ID.
+- **`\\?\C:\` paths.** The library drops a file, and its URL, when its
+  destination path starts with `\\?\`. `BitsParser.py` corrects that.
 - **`--no-sid-lookup`.** Writes only `OwnerSID`, without resolving it against
   the accounts of the machine running BitsParser. Cyber Triage passes it. The
   lookup only works on Windows. On Linux, without this option, each SID prints
@@ -63,9 +69,9 @@ artifacts for the run. Only a tag publishes a release.
 
 Never move or reuse a tag. Cyber Triage pins a release by its SHA-256.
 
-The smoke test in the workflow needs no BITS database. Before pinning a new
-release in Cyber Triage, run its `BITSDbParserTest`, which parses qmgr.db files
-from Windows 11 24H2 and Server 2025.
+The smoke test in the workflow makes its own small `qmgr0.dat` files. Before
+pinning a new release in Cyber Triage, run its `BITSDbParserTest`, which parses
+databases from real Windows hosts.
 
 ## Updating a dependency
 

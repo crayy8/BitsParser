@@ -29,7 +29,28 @@ except Exception:
     pass
 
 import bits
+from bits.const import JOB_DELIMITERS
+from bits.helpers.fields import DelimitedField
 from bits.structs import FILE, CONTROL, JOB
+from construct import Seek
+
+
+# The library has no job delimiter for Windows XP (NT 5.1)
+JOB_DELIMITERS[0] = 'DD63784CCDD8F74A82EF8553C0B640C4'
+
+
+# The library finds a file entry by the first colon, which it takes for the one in "C:\". It steps back from there
+# over the drive letter and the 4-byte length to where the entry starts. In "\\?\C:\" the prefix is in between too.
+# FILE is changed in place because the library's own modules use the same object.
+LONG_PATH_PREFIX = '\\\\?\\'.encode('utf-16-le')
+FILE.subcons[0:2] = [
+    'before_colon' / DelimitedField(b':'),
+    Seek(lambda ctx: -6 - (len(LONG_PATH_PREFIX) if ctx.before_colon[:-2].endswith(LONG_PATH_PREFIX) else 0), whence=1),
+]
+
+
+# Marks a qmgr0.dat or qmgr1.dat file
+QMGR_SIGNATURE = b'\x13\xf7\x2b\xc8\x40\x99\x12\x4a\x9f\x1a\x3a\xae\xbd\x89\x4e\xea'
 
 
 # XFER_HEADER defined as bytes
@@ -88,10 +109,9 @@ class BitsParser:
 
 
     def is_qmgr_database(file_data):
-        """ Attempts to locate pattern at 0x10 found in qmgr databases (prior to Windows 10) """
-        if file_data[0x10:0x20] == b'\x13\xf7\x2b\xc8\x40\x99\x12\x4a\x9f\x1a\x3a\xae\xbd\x89\x4e\xea':
-            return True
-        return False
+        """ Checks for the signature of a qmgr database that is not an ESE database (before Windows 10 version 1709) """
+        # Since Windows 8.1 there is an 8-byte counter in front of the signature
+        return QMGR_SIGNATURE in (file_data[0x10:0x20], file_data[0x18:0x28])
 
 
     def is_qmgr10_database(file_data):
