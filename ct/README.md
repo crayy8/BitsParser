@@ -24,13 +24,28 @@ Work happens on `master`. Upstream is
   `BitsParser.py` adds the XP (NT 5.1) one. Without it, XP jobs have no ID.
 - **`\\?\C:\` paths.** The library drops a file, and its URL, when its
   destination path starts with `\\?\`. `BitsParser.py` corrects that.
+- **A whole directory in one run.** Upstream writes the output once per file,
+  so with `-o` only the last file's jobs were left. The fork writes the jobs of
+  all files once, so that a job's last entry has its latest state: first what the
+  database has left of deleted or changed jobs, then the logs from the oldest to
+  the newest, then the jobs that are active in the database. `SourceFile` names the
+  file an entry was found in.
+- **Jobs matched with files across logs.** With `--carveall`, a job gets its
+  files even when they are in another log, and so does every copy of a job, not
+  only the first.
+- **Jobs of a damaged database.** With carving, the jobs that can still be found
+  are written when the database's own index can't be read.
+- **Faster.** A search in the library that compared byte by byte is replaced.
+  Reading a directory takes 1 to 3 seconds instead of 15 to 30.
 - **`--no-sid-lookup`.** Writes only `OwnerSID`, without resolving it against
   the accounts of the machine running BitsParser. Cyber Triage passes it. The
   lookup only works on Windows. On Linux, without this option, each SID prints
   a warning to stderr.
-- **Failure exit code.** Exits 1, without writing output, when a file named by
-  `-i` is not a recognized BITS database or cannot be parsed. Cyber Triage
-  reports that exit code as a host analysis issue.
+- **Failure exit code.** Exits 1 when a file named by `-i`, or a database in a
+  directory, is not a recognized BITS database or cannot be parsed. The jobs that
+  were found anyway, by carving or in other files, are still written. Without any,
+  there is no output file. Cyber Triage reports that exit code as a host analysis
+  issue.
 - **Pinned build.** `requirements-build.txt` pins PyInstaller and its
   dependencies, and `.github/workflows/ct_release.yml` builds the executables.
 
@@ -69,7 +84,7 @@ artifacts for the run. Only a tag publishes a release.
 
 Never move or reuse a tag. Cyber Triage pins a release by its SHA-256.
 
-The smoke test in the workflow makes its own small `qmgr0.dat` files. Before
+The smoke test in the workflow makes its own small `qmgr0.dat` files and logs. Before
 pinning a new release in Cyber Triage, run its `BITSDbParserTest`, which parses
 databases from real Windows hosts.
 

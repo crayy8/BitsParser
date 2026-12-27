@@ -30,13 +30,29 @@ except Exception:
 
 import bits
 from bits.const import JOB_DELIMITERS
-from bits.helpers.fields import DelimitedField
 from bits.structs import FILE, CONTROL, JOB
-from construct import Seek
+from construct import Construct, ConstructError, Seek
 
 
 # The library has no job delimiter for Windows XP (NT 5.1)
 JOB_DELIMITERS[0] = 'DD63784CCDD8F74A82EF8553C0B640C4'
+
+
+class UntilMarker(Construct):
+    """ Everything up to a marker. The library's DelimitedField does the same, but one byte at a time, which took most of the run time """
+
+    def __init__(self, marker):
+        super().__init__()
+        self.marker = marker
+
+
+    def _parse(self, stream, context, path):
+        start = stream.tell()
+        length = stream.read().find(self.marker)
+        if length < 0:
+            raise ConstructError('Marker not found')
+        stream.seek(start)
+        return stream.read(length)
 
 
 # The library finds a file entry by the first colon, which it takes for the one in "C:\". It steps back from there
@@ -44,7 +60,7 @@ JOB_DELIMITERS[0] = 'DD63784CCDD8F74A82EF8553C0B640C4'
 # FILE is changed in place because the library's own modules use the same object.
 LONG_PATH_PREFIX = '\\\\?\\'.encode('utf-16-le')
 FILE.subcons[0:2] = [
-    'before_colon' / DelimitedField(b':'),
+    'before_colon' / UntilMarker(b':'),
     Seek(lambda ctx: -6 - (len(LONG_PATH_PREFIX) if ctx.before_colon[:-2].endswith(LONG_PATH_PREFIX) else 0), whence=1),
 ]
 
@@ -55,6 +71,10 @@ QMGR_SIGNATURE = b'\x13\xf7\x2b\xc8\x40\x99\x12\x4a\x9f\x1a\x3a\xae\xbd\x89\x4e\
 
 # XFER_HEADER defined as bytes
 XFER_HEADER = b'\x36\xDA\x56\x77\x6F\x51\x5A\x43\xAC\xAC\x44\xA2\x48\xFF\xF3\x4D'
+
+
+CONTROL.subcons[-1] = 'access_token' / UntilMarker(XFER_HEADER)
+JOB.subcons[3] = 'files' / UntilMarker(XFER_HEADER)
 
 
 # File and job delimiter constants for Windows 10
@@ -82,7 +102,10 @@ class BitsParser:
         self.failed = False
 
         self.sid_user_cache = {}
-        self.visited_jobs = set()
+        # The unique jobs of all files by their age (see add_jobs) and hash, written together at the end
+        self.jobs = {}
+        # The file entries of all files by their GUID. A job and its files can be in different logs, and a job can be there more than once.
+        self.all_file_entries = {}
         # Assume files are from Windows 10 by default -- will be verified later
         self.is_win_10 = True
 
@@ -119,6 +142,17 @@ class BitsParser:
         if file_data[4:8] == b'\xEF\xCD\xAB\x89':
             return True
         return False
+
+
+    def has_database_name(file_path):
+        """ Checks if the file is named like a BITS database: qmgr.db, or qmgr0.dat and qmgr1.dat on older systems """
+        return os.path.basename(file_path).lower() in ('qmgr.db', 'qmgr0.dat', 'qmgr1.dat')
+
+
+    def age_order(name):
+        """ Sort key for the files of a queue directory, from the oldest jobs to the newest: edbtmp.log (a used log that is kept to be written again), edb00001.log and up, edb.log, and the databases, with the format that Windows 10 changed to last """
+        name = name.lower()
+        return (BitsParser.has_database_name(name), name in ('edb.log', 'qmgr.db'), name != 'edbtmp.log', name)
 
 
     def load_qmgr_jobs(self, file_path):
@@ -185,7 +219,7 @@ class BitsParser:
                 for i in range(0, num_file_refs):
                     # Parse the GUID and attempt to find correlated FILE
                     cur_guid = file_ref_data[4+i*16:4+(i+1)*16]
-                    file_job = self.file_entries.pop(cur_guid, None)
+                    file_job = self.file_entries.pop(cur_guid, None) or self.all_file_entries.get(cur_guid)
                     if file_job:
                         parsed_job['files'].extend(file_job['files'])
             except Exception:
@@ -297,12 +331,9 @@ class BitsParser:
         return jobs
 
 
-    def carve_qmgr10_records(self, file_data):
-        """ Attempts to carve jobs from a qmgr database file using expected file and job GUIDs"""
-        jobs = []
-        self.file_entries = {}
-
-        # Carve file entries from the database, store to file_entries mapping
+    def carve_qmgr10_file_entries(self, file_data):
+        """ Attempts to carve file entries from a qmgr database file, returns them by their GUID """
+        file_entries = {}
         cur_offset = file_data.find(WIN10_FILE_DELIMITER)
         while cur_offset > 0:
             next_offset = file_data.find(WIN10_FILE_DELIMITER, cur_offset+len(WIN10_FILE_DELIMITER))
@@ -312,8 +343,15 @@ class BitsParser:
                 file_job = self.parse_qmgr10_file(file_data[cur_offset+16:], True)
             if file_job:
                 guid = file_data[cur_offset-22:cur_offset-6]
-                self.file_entries[guid] = file_job
+                file_entries[guid] = file_job
             cur_offset = next_offset
+        return file_entries
+
+
+    def carve_qmgr10_records(self, file_data):
+        """ Attempts to carve jobs from a qmgr database file using expected file and job GUIDs"""
+        jobs = []
+        self.file_entries = self.carve_qmgr10_file_entries(file_data)
 
         # Carve jobs from the database (note that there are multiple potential job delimiters)
         for job_delimiter in WIN10_JOB_DELIMITERS:
@@ -341,69 +379,44 @@ class BitsParser:
         Unfortunately there is not a way to correlate job and file entries in Win10 qmgr databases, so we have to create separate entries for each.
         """
 
-        # Parse active job and file records in the database
-        jobs = self.load_qmgr10_db(file_data)
-
         # Carve deleted job and file entires if requested
+        jobs = []
         if self.carve_db_files or self.carve_all_files:
             jobs.extend(self.carve_qmgr10_records(file_data))
 
+        # Parse active job and file records in the database. They go last, as the newest.
+        try:
+            jobs.extend(self.load_qmgr10_db(file_data))
+        except Exception:
+            print('Exception occurred reading the active jobs: ' + traceback.format_exc(), file=sys.stderr)
+            self.failed = True
         return jobs
 
 
-    def output_jobs(self, file_path, jobs):
-        """Cleans up and outputs the parsed jobs from the qmgr database files"""
+    def add_jobs(self, file_path, jobs):
+        """ Adds the jobs of one file to the output. A job that is already there moves to the end. """
+        is_database = BitsParser.has_database_name(file_path)
+        for job in jobs:
+            # Skip incomplete carved jobs as they do not contain useful info
+            if job.is_carved() and not job.is_useful_for_analysis():
+                continue
 
-        # If an output file is specified, open it and use it instead of stdout
+            job.job_dict['SourceFile'] = os.path.basename(file_path)
+            # What a database has left of a job is older than the logs, as changes are written to these first. Its active jobs are the newest.
+            age = 1 if not is_database else 0 if job.is_carved() else 2
+            self.jobs.pop((age, job.hash), None)
+            self.jobs[(age, job.hash)] = job.job_dict
+
+
+    def output_jobs(self):
+        """ Writes the jobs of all files as one JSON document, to the output file if there is one and otherwise to stdout """
+        jobs = [self.jobs[key] for key in sorted(self.jobs, key=lambda key: key[0])]
+        document = json.dumps({"jobs": jobs}, indent=4)
         if self.out_file:
-            orig_stdout = sys.stdout
-            sys.stdout = open(self.out_file, "w")
-
-        try:
-            for job in jobs:
-                # Skip incomplete carved jobs as they do not contain useful info
-                if job.is_carved() and not job.is_useful_for_analysis():
-                    continue
-
-                # Output unique jobs
-                if job.hash not in self.visited_jobs:
-                    formatted_job = json.dumps(job.job_dict, indent=4)
-                    print(formatted_job)
-
-                    self.visited_jobs.add(job.hash)
-        finally:
-            if self.out_file:
-                sys.stdout.close()
-                sys.stdout = orig_stdout
-
-
-    def output_jobs_properjson(self, file_path, jobs):
-        """Cleans up and outputs the parsed jobs from the qmgr database files"""
-
-        # If an output file is specified, open it and use it instead of stdout
-        if self.out_file:
-            orig_stdout = sys.stdout
-            sys.stdout = open(self.out_file, "w")
-
-        try:
-            uniquejobs = []
-            for job in jobs:
-                # Skip incomplete carved jobs as they do not contain useful info
-                if job.is_carved() and not job.is_useful_for_analysis():
-                    continue
-
-                # Output unique jobs
-                if job.hash not in self.visited_jobs:
-                    uniquejobs.append(job)
-                    self.visited_jobs.add(job.hash)
-
-            results = [j.job_dict for j in uniquejobs]
-            jobsJson = json.dumps({"jobs" : results}, indent=4)
-            print(jobsJson)
-        finally:
-            if self.out_file:
-                sys.stdout.close()
-                sys.stdout = orig_stdout
+            with open(self.out_file, "w") as f:
+                print(document, file=f)
+        else:
+            print(document)
 
 
     def process_file(self, file_path, named_directly=False):
@@ -423,20 +436,20 @@ class BitsParser:
             elif BitsParser.is_qmgr10_database(file_data):
                 jobs = self.load_qmgr10_jobs(file_data)
 
-            # Try to "carve" jobs if the file is not a qmgr database (and carving is enabled)
-            elif self.carve_all_files:
-                if self.is_win_10:
-                    jobs = self.carve_qmgr10_records(file_data)
-                else:
-                    jobs = self.load_non_qmgr_jobs(file_data)
+            else:
+                # A directory also holds ESE logs and checkpoints, so there only a file with a database's name is an error
+                if BitsParser.has_database_name(file_path) or (named_directly and not self.carve_all_files):
+                    print(f'{file_path} is not a recognized BITS database', file=sys.stderr)
+                    self.failed = True
 
-            # A directory also holds ESE logs and checkpoints, so only a file named directly is an error
-            elif named_directly:
-                print(f'{file_path} is not a recognized BITS database', file=sys.stderr)
-                self.failed = True
-                return
+                # Try to "carve" jobs if the file is not a qmgr database (and carving is enabled)
+                if self.carve_all_files:
+                    if self.is_win_10:
+                        jobs = self.carve_qmgr10_records(file_data)
+                    else:
+                        jobs = self.load_non_qmgr_jobs(file_data)
 
-            self.output_jobs_properjson(file_path, jobs)
+            self.add_jobs(file_path, jobs)
 
         except Exception:
             print(f'Exception occurred processing file {file_path}: ' + traceback.format_exc(), file=sys.stderr)
@@ -455,19 +468,34 @@ class BitsParser:
         """ Finds and processes BITS database files """
 
         # If the queue "directory" is a file, just process the file
-        if os.path.isfile(self.queue_dir):
-            self.process_file(self.queue_dir, named_directly=True)
-            return
+        named_directly = os.path.isfile(self.queue_dir)
+        if named_directly:
+            paths = [self.queue_dir]
+        else:
+            # Determine if the directory appears to belong to a Windows 10 system or an older system for carving
+            self.determine_directory_architecture(self.queue_dir)
+            paths = [self.queue_dir + os.sep + f for f in sorted(os.listdir(self.queue_dir), key=BitsParser.age_order)]
+            paths = [path for path in paths if os.path.isfile(path)]
 
-        # Determine if the directory appears to belong to a Windows 10 system or an older system for carving
-        self.determine_directory_architecture(self.queue_dir)
+        if self.is_win_10 and (self.carve_db_files or self.carve_all_files):
+            self.collect_file_entries(paths)
+        for path in paths:
+            self.process_file(path, named_directly)
 
-        # List files in the queue directory and process
-        for f in os.listdir(self.queue_dir):
-            cur_path = self.queue_dir + os.sep + f
-            if not os.path.isfile(cur_path):
-                continue
-            self.process_file(cur_path)
+        # Without output, the caller can tell that nothing could be read
+        if self.jobs or not self.failed:
+            self.output_jobs()
+
+
+    def collect_file_entries(self, paths):
+        """ Carves the file entries of all files. It goes before the jobs, so that a job finds its files wherever they are. """
+        for path in paths:
+            try:
+                with open(path, "rb") as f:
+                    self.all_file_entries.update(self.carve_qmgr10_file_entries(f.read()))
+            except Exception:
+                # process_file reports it
+                pass
 
 
 class BitsJob:

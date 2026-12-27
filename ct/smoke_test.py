@@ -6,7 +6,7 @@ Usage: smoke_test.py <BitsParser.exe or BitsParser>
 Run it with the Python that has PyInstaller installed, on the platform the exe
 was built for.
 
-Makes the qmgr0.dat files it needs. The real-data check is BITSDbParserTest in
+Makes the qmgr0.dat files and the transaction logs it needs. The real-data check is BITSDbParserTest in
 Cyber Triage, which runs the release on databases from real Windows hosts.
 """
 
@@ -47,6 +47,11 @@ OLD_DATABASES = (
     ("Windows 10 1511", 24, "B346ED3D3B10F944BC2FE8378BD31986", "\\\\?\\C:\\Temp\\a.bin"),
 )
 
+# What a job record and a file record start with in qmgr.db and its transaction logs
+JOB_RECORD = bytes.fromhex("A15609E143AFC94292E66F9856EBA7F6")
+FILE_RECORD = bytes.fromhex("E4CF9E5146D99743B73E268513051AB2")
+ESE_SIGNATURE = bytes.fromhex("EFCDAB89")
+
 
 def run(arguments):
     """Runs a command and returns its exit code and combined output."""
@@ -61,25 +66,42 @@ def text(value):
     return struct.pack("<I", len(value) + 1) + (value + "\0").encode("utf-16-le")
 
 
-def old_database(signature_offset, job_delimiter, destination):
-    """Returns a qmgr0.dat file, the format before qmgr.db, that holds one job with one file."""
-    delimiter = bytes.fromhex(job_delimiter)
+def file_entry(destination):
+    """Returns what BITS stores about a file."""
+    return (
+        text(destination) + text(SOURCE_URL) + text("C:\\Temp\\BIT1.tmp")
+        + struct.pack("<QQB", 5, 10, 1)
+        + text("C:\\") + text("\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\")
+    )
+
+
+def job_entry(job_id, state, files):
+    """Returns what BITS stores about a job with one file. files is the file itself, or its GUID since qmgr.db."""
     created = struct.pack("<Q", 131000000000000000)
-    job = (
-        struct.pack("<IIII", 0, 2, 0, 0)  # download, normal priority, queued
-        + uuid.UUID(JOB_ID).bytes_le
+    return (
+        struct.pack("<IIII", 0, 2, state, 0)  # download, normal priority
+        + uuid.UUID(job_id).bytes_le
         + text("Smoke test") + text("") + text("") + text("")
         + text("S-1-5-18")
         + bytes(8)
         + TRANSFER_MARKER
         + struct.pack("<I", 1)  # number of files
-        + text(destination) + text(SOURCE_URL) + text("C:\\Temp\\BIT1.tmp")
-        + struct.pack("<QQB", 5, 10, 1)
-        + text("C:\\") + text("\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\")
+        + files
         + TRANSFER_MARKER
         + struct.pack("<IIII", 0, 0, 600, 1209600)
         + created * 3 + bytes(14) + created * 2
     )
+
+
+def log_file(*records):
+    """Returns a transaction log with these records, some space apart."""
+    return bytes(4096) + b"".join(record + bytes(512) for record in records)
+
+
+def old_database(signature_offset, job_delimiter, destination):
+    """Returns a qmgr0.dat file, the format before qmgr.db, that holds one job with one file."""
+    delimiter = bytes.fromhex(job_delimiter)
+    job = job_entry(JOB_ID, 0, file_entry(destination))
     return (
         bytes(signature_offset)
         + QMGR_SIGNATURE
@@ -110,6 +132,73 @@ def check_old_databases(exe, directory):
         print(f"{name} database: exit code {exit_code}, jobs {found}")
         if exit_code != 0 or found != [(JOB_ID, destination, SOURCE_URL)]:
             failures.append(f"the {name} database gave exit code {exit_code} and {found}: {output}")
+    return failures
+
+
+def check_directory(exe, directory):
+    """Parses a directory with transaction logs, and one with two old databases. Returns what is wrong with the results."""
+    failures = []
+    file_id = uuid.UUID("00000001-0000-0000-0000-000000000000").bytes_le
+    other_job_id = JOB_ID.replace("0f0e", "1f1e")
+    destination = "C:\\Temp\\a.bin"
+
+    # The file is only in the oldest log. The job was queued when that was written, and is transferred in the newest.
+    logs = {
+        "edb.log": log_file(JOB_RECORD + job_entry(JOB_ID, 6, file_id)),
+        "edb00001.log": log_file(JOB_RECORD + job_entry(other_job_id, 0, file_id)),
+        "edbtmp.log": log_file(
+            file_id + bytes(6) + FILE_RECORD + file_entry(destination) + bytes(37), JOB_RECORD + job_entry(JOB_ID, 0, file_id)
+        ),
+    }
+    remnant = bytes(4) + ESE_SIGNATURE + log_file(JOB_RECORD + job_entry(JOB_ID, 3, file_id))
+    files = [(destination, SOURCE_URL)]
+    logs_expected = [
+        (JOB_ID, "queued", files, "edbtmp.log"),
+        (other_job_id, "queued", files, "edb00001.log"),
+        (JOB_ID, "transferred", files, "edb.log"),
+    ]
+    old = {
+        "qmgr0.dat": old_database(16, OLD_DATABASES[1][2], destination),
+        "qmgr1.dat": old_database(16, OLD_DATABASES[1][2], "C:\\Temp\\b.bin"),
+    }
+    old_expected = [
+        (JOB_ID, "queued", files, "qmgr0.dat"),
+        (JOB_ID, "queued", [("C:\\Temp\\b.bin", SOURCE_URL)], "qmgr1.dat"),
+    ]
+    cases = (
+        ("logs", logs, 0, logs_expected),
+        # The jobs in the logs are not lost when the database is unreadable, and the exit code still reports it
+        ("logs and a damaged database", {**logs, "qmgr.db": bytes(65536)}, 1, logs_expected),
+        # What such a database has left of a job is still found, and is older than what the logs have
+        ("logs and a database without an index", {**logs, "qmgr.db": remnant}, 1, [(JOB_ID, "suspended", files, "qmgr.db")] + logs_expected),
+        ("old databases", old, 0, old_expected),
+    )
+    for name, contents, expected_code, expected in cases:
+        queue = os.path.join(directory, name)
+        out = os.path.join(directory, f"{name}.json")
+        os.mkdir(queue)
+        for file_name, content in contents.items():
+            with open(os.path.join(queue, file_name), "wb") as file_object:
+                file_object.write(content)
+
+        # The arguments Cyber Triage passes, in BitsParserCommand.
+        exit_code, output = run([exe, "-i", queue, "-o", out, "--carveall", "--no-sid-lookup"])
+        found = []
+        if os.path.isfile(out):
+            with open(out, encoding="utf-8") as file_object:
+                found = [
+                    (
+                        job.get("JobId"),
+                        job.get("JobState"),
+                        [(file.get("DestFile"), file.get("SourceURL")) for file in job.get("Files", [])],
+                        job.get("SourceFile"),
+                    )
+                    for job in json.load(file_object)["jobs"]
+                    if "JobId" in job
+                ]
+        print(f"directory with {name}: exit code {exit_code}, jobs {found}")
+        if exit_code != expected_code or found != expected:
+            failures.append(f"the directory with {name} gave exit code {exit_code} and {found}: {output}")
     return failures
 
 
@@ -158,7 +247,6 @@ def main():
             file_object.write(bytes(65536))
         out = os.path.join(directory, "zeros.json")
 
-        # The arguments Cyber Triage passes, in BitsParserCommand.
         exit_code, output = run(
             [exe, "-i", zeros, "-o", out, "--carvedb", "--no-sid-lookup"]
         )
@@ -175,6 +263,7 @@ def main():
             )
 
         failures.extend(check_old_databases(exe, directory))
+        failures.extend(check_directory(exe, directory))
 
     archive = CArchiveReader(exe)
     names = [name.lower() for name in archive.toc]
