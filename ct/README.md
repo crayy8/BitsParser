@@ -33,6 +33,14 @@ Work happens on `master`. Upstream is
 - **Jobs matched with files across logs.** With `--carveall`, a job gets its
   files even when they are in another log, and so does every copy of a job, not
   only the first.
+- **Uploads and jobs with errors in `qmgr.db`.** Upstream takes every job for a
+  download, misses the files of an upload, and gives a job that has an error no
+  times or wrong ones, as the records are not quite like those of `qmgr0.dat`.
+- **`ModifiedTime` in `qmgr.db`.** It is the time that Windows itself reports as the
+  job's last change. Upstream gives the time the job was last saved.
+- **Values as they are.** A `%NAME%` in a path stays, where upstream fills in the
+  variable of the machine running BitsParser. A text that has a control character
+  keeps its accented and non-Latin letters.
 - **Jobs of a damaged database.** With carving, the jobs that can still be found
   are written when the database's own index can't be read.
 - **Faster.** A search in the library that compared byte by byte is replaced.

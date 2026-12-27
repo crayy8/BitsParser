@@ -49,8 +49,13 @@ OLD_DATABASES = (
 
 # What a job record and a file record start with in qmgr.db and its transaction logs
 JOB_RECORD = bytes.fromhex("A15609E143AFC94292E66F9856EBA7F6")
+UPLOAD_RECORD = bytes.fromhex("D057568F2C013E4EAD2CF4A5D7656FAF")  # in front of JOB_RECORD
 FILE_RECORD = bytes.fromhex("E4CF9E5146D99743B73E268513051AB2")
 ESE_SIGNATURE = bytes.fromhex("EFCDAB89")
+
+# Times as Windows stores them, in 100-nanosecond steps
+CREATED = 131000000000000000  # 2016-02-15T08:53:20Z
+MINUTE = 600000000
 
 
 def run(arguments):
@@ -66,30 +71,30 @@ def text(value):
     return struct.pack("<I", len(value) + 1) + (value + "\0").encode("utf-16-le")
 
 
-def file_entry(destination):
+def file_entry(destination, source=SOURCE_URL):
     """Returns what BITS stores about a file."""
     return (
-        text(destination) + text(SOURCE_URL) + text("C:\\Temp\\BIT1.tmp")
+        text(destination) + text(source) + text("C:\\Temp\\BIT1.tmp")
         + struct.pack("<QQB", 5, 10, 1)
         + text("C:\\") + text("\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\")
     )
 
 
-def job_entry(job_id, state, files):
+def job_entry(job_id, state, files, job_type=0, name="Smoke test", errors=(), changed=CREATED):
     """Returns what BITS stores about a job with one file. files is the file itself, or its GUID since qmgr.db."""
-    created = struct.pack("<Q", 131000000000000000)
     return (
-        struct.pack("<IIII", 0, 2, state, 0)  # download, normal priority
+        struct.pack("<IIII", 0, 2, state, job_type)  # normal priority
         + uuid.UUID(job_id).bytes_le
-        + text("Smoke test") + text("") + text("") + text("")
+        + text(name) + text("") + text("") + text("")
         + text("S-1-5-18")
         + bytes(8)
         + TRANSFER_MARKER
         + struct.pack("<I", 1)  # number of files
         + files
         + TRANSFER_MARKER
-        + struct.pack("<IIII", 0, 0, 600, 1209600)
-        + created * 3 + bytes(14) + created * 2
+        + struct.pack("<I", len(errors)) + b"".join(errors)
+        + struct.pack("<III", 0, 600, 1209600)
+        + struct.pack("<QQQ", CREATED, CREATED + 10 * MINUTE, changed) + bytes(14) + struct.pack("<QQ", CREATED, CREATED)
     )
 
 
@@ -202,6 +207,54 @@ def check_directory(exe, directory):
     return failures
 
 
+def check_records(exe, directory):
+    """Parses a log with an upload and with jobs that have an error. Returns what is wrong with the results."""
+    download_id, old_id = (JOB_ID.replace("0f0e", start) for start in ("1f1e", "2f2e"))
+    upload_file, download_file, damaged_file = (
+        uuid.UUID(f"0000000{number}-0000-0000-0000-000000000000").bytes_le for number in (1, 2, 3)
+    )
+    # A path with a variable is a path like any other, and not to be filled in from the machine that runs this
+    source, destination = "\\\\server\\share\\report.zip", "C:\\Temp\\%PATH%$HOME\\\u00fc.bin"
+    # The error code has 4 bytes, and 8 in Windows 10 version 1709
+    error = struct.pack("<IIIIIB", 0x80072EE7, 5, 0, 0, 0, 0)
+    old_error = struct.pack("<QIIIIB", 0x80072EE7, 5, 0, 0, 0, 0)
+    queue = os.path.join(directory, "records")
+    out = os.path.join(directory, "records.json")
+    os.mkdir(queue)
+    with open(os.path.join(queue, "edb.log"), "wb") as file_object:
+        file_object.write(log_file(
+            # The file of an upload has a time in front
+            upload_file + bytes(6) + FILE_RECORD + struct.pack("<Q", CREATED) + file_entry(source) + bytes(37),
+            download_file + bytes(6) + FILE_RECORD + file_entry(destination) + bytes(37),
+            damaged_file + bytes(6) + FILE_RECORD + file_entry("overwritten", "overwritten") + bytes(37),
+            # A name with a control character, and with what a longer one has left after its end
+            UPLOAD_RECORD + JOB_RECORD + job_entry(JOB_ID, 5, upload_file, 1, "Pr\u00fcfung\a\0\u7396", [error], CREATED + 2 * MINUTE),
+            JOB_RECORD + job_entry(download_id, 4, download_file, errors=[error], changed=CREATED + 3 * MINUTE),
+            # With two errors, these times also give a date when read with the wrong size
+            JOB_RECORD + job_entry(old_id, 4, download_file, errors=[old_error, old_error], changed=CREATED + 4 * MINUTE),
+        ))
+    created = "2016-02-15T08:53:20Z"
+    expected = [
+        (JOB_ID, "upload", "transient_error", "Pr\u00fcfung", created, "2016-02-15T08:55:20Z", [source]),
+        (download_id, "download", "error", "Smoke test", created, "2016-02-15T08:56:20Z", [destination]),
+        (old_id, "download", "error", "Smoke test", created, "2016-02-15T08:57:20Z", [destination]),
+    ]
+
+    exit_code, output = run([exe, "-i", queue, "-o", out, "--carveall", "--no-sid-lookup"])
+    found = []
+    if os.path.isfile(out):
+        with open(out, encoding="utf-8") as file_object:
+            found = [
+                tuple(job.get(field) for field in ("JobId", "JobType", "JobState", "JobName", "CreationTime", "ModifiedTime"))
+                + ([file.get("DestFile") for file in job.get("Files", [])],)
+                for job in json.load(file_object)["jobs"]
+            ]
+    print(f"upload and errors: exit code {exit_code}, jobs {ascii(found)}")
+    if exit_code != 0 or found != expected:
+        return [f"the log with an upload and errors gave exit code {exit_code} and {ascii(found)}: {output}"]
+    return []
+
+
 def glibc_needed(path):
     """Returns the newest glibc symbol version an ELF file needs, or None."""
     exit_code, output = run(["objdump", "-p", path])
@@ -264,6 +317,7 @@ def main():
 
         failures.extend(check_old_databases(exe, directory))
         failures.extend(check_directory(exe, directory))
+        failures.extend(check_records(exe, directory))
 
     archive = CArchiveReader(exe)
     names = [name.lower() for name in archive.toc]

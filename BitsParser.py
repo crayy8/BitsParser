@@ -13,7 +13,6 @@
 import os
 import sys
 import json
-import string
 import struct
 import hashlib
 import argparse
@@ -30,8 +29,8 @@ except Exception:
 
 import bits
 from bits.const import JOB_DELIMITERS
-from bits.structs import FILE, CONTROL, JOB
-from construct import Construct, ConstructError, Seek
+from bits.structs import CONTROL, ERROR, FILE, JOB, METADATA
+from construct import Array, Construct, ConstructError, Embedded, Int32ul, Seek, Struct, this
 
 
 # The library has no job delimiter for Windows XP (NT 5.1)
@@ -75,6 +74,16 @@ XFER_HEADER = b'\x36\xDA\x56\x77\x6F\x51\x5A\x43\xAC\xAC\x44\xA2\x48\xFF\xF3\x4D
 
 CONTROL.subcons[-1] = 'access_token' / UntilMarker(XFER_HEADER)
 JOB.subcons[3] = 'files' / UntilMarker(XFER_HEADER)
+
+
+# The records of qmgr.db differ from those of the older files, which the library is made for:
+# - A file record starts with the destination, so there is no colon to search for.
+# - An error has a 4-byte code instead of 8. Windows 10 version 1709 still had 8.
+FILE10 = Struct(*FILE.subcons[2:])
+ERROR10 = Struct('code' / Int32ul, *ERROR.subcons[1:])
+METADATA10 = Struct(METADATA.subcons[0], 'errors' / Array(this.error_count, ERROR10), *METADATA.subcons[2:])
+JOB10 = Struct(*JOB.subcons[:-1], Embedded(METADATA10))
+JOB10_TYPES = {0: 'download', 1: 'upload', 2: 'upload_reply'}
 
 
 # File and job delimiter constants for Windows 10
@@ -184,6 +193,30 @@ class BitsParser:
         return jobs
 
 
+    @staticmethod
+    def parse_qmgr10_job_entry(job_data):
+        """ Parses a job entry of a Win10 qmgr database. Nothing in it tells the size of its errors, so it is the one that gives sensible times. """
+        entries = []
+        for layout in (JOB10, JOB):
+            try:
+                entry = layout.parse(job_data)
+            except Exception:
+                continue
+            times = [name for name in ('ctime', 'mtime') if 2000 <= entry[name].year < 2100]
+            if len(times) == 2 and entry.ctime <= entry.mtime:
+                return entry
+            entries.append((len(times), entry))
+        if not entries:
+            raise ValueError('Not a job entry')
+
+        # The record is damaged, or the clock was set back. Take the size that gives more times, without the impossible ones.
+        _, entry = max(entries, key=lambda item: item[0])
+        for name in ('ctime', 'mtime'):
+            if not 2000 <= entry[name].year < 2100:
+                entry[name] = None
+        return entry
+
+
     def parse_qmgr10_job(self, job_data):
         """Attempt to parse job data from the Win10 qmgr database"""
         # Skip small entires that are not valid
@@ -199,13 +232,20 @@ class BitsParser:
 
             # Parse as a JOB
             try:
-                parsed_job = JOB.parse(job_data)
+                parsed_job = self.parse_qmgr10_job_entry(job_data)
             except Exception:
                 # If it fails to parse as a JOB, at least try to parse as a CONTROL struct
                 try:
                     parsed_job = CONTROL.parse(job_data)
                 except Exception:
                     return None
+
+            # The type is the fourth number here, not the first
+            parsed_job['type'] = JOB10_TYPES.get(struct.unpack_from("<L", job_data, 12)[0], parsed_job['type'])
+            # Windows reports this time as the job's last change. The one that the library takes for it is when the job was last saved.
+            times = [parsed_job.get(name) for name in ('ctime', 'other_time0', 'mtime')]
+            if all(times) and times == sorted(times):
+                parsed_job['mtime'] = parsed_job['other_time0']
 
             try:
                 # Following the JOB entry, there are usually XFER refs to FILE GUIDs
@@ -241,13 +281,20 @@ class BitsParser:
             return None
         try:
             # Because it can be expensive to parse a FILE structure if the data is not valid,
-            # do a simple check to see if the filename length is valid
-            filename_length = struct.unpack_from("<L", file_data)[0]
-            if 4 + filename_length * 2 > len(file_data):
+            # do a simple check to see if the filename length is valid. The file of an upload has a time in front of it.
+            for start in (0, 8):
+                filename_length = struct.unpack_from("<L", file_data, start)[0]
+                if 0 < filename_length and start + 4 + filename_length * 2 <= len(file_data):
+                    break
+            else:
                 return None
+            file_data = file_data[start:]
 
             # Parse the FILE
-            parsed_file = FILE.parse(file_data)
+            parsed_file = FILE10.parse(file_data)
+            # A record that is partly overwritten can have anything there. One of the two names is enough to keep it.
+            if parsed_file.dest_fn[1:2] != ':' and not parsed_file.dest_fn.startswith('\\\\') and '://' not in parsed_file.src_fn:
+                return None
 
             # Build a BitsJob for the file entry (set entry as files list)
             cur_job = {}
@@ -308,7 +355,7 @@ class BitsParser:
             if file_record is None:
                 break
             guid = file_record.get(b'Id')
-            new_job = self.parse_qmgr10_file(file_record.get(b'Blob', b''), False)
+            new_job = self.parse_qmgr10_file(file_record.get(b'Blob', b'')[16:], False)
             if guid and new_job:
                 self.file_entries[guid] = new_job
 
@@ -320,6 +367,9 @@ class BitsParser:
                 break
             guid = job_record.get(b'Id')
             job_data = job_record.get(b'Blob', b'')[16:]
+            # An upload has one more header in front of the one that every job has
+            if job_data[:16] in WIN10_JOB_DELIMITERS:
+                job_data = job_data[16:]
             new_job = self.parse_qmgr10_job(job_data)
             if guid and new_job:
                 jobs.append(new_job)
@@ -572,7 +622,8 @@ class BitsJob:
         """ Simple escape function to eliminating non-printable characters from strings """
         if not isinstance(input_str, str) or input_str.isprintable():
             return input_str
-        return ''.join(filter(lambda x: x in string.printable, input_str))
+        # A null ends the text, so in a damaged record what follows is not part of it
+        return ''.join(c for c in input_str.split('\0')[0] if c.isprintable() or c in '\r\n\t')
 
 
     def parse(self):
@@ -581,7 +632,6 @@ class BitsJob:
         Does some formatting and type conversion.  Also computes a hash of the job for quick comparison.
         """
 
-        file_fields = ['args', 'cmd', 'dest_fn', 'tmp_fn']
         job_hash = hashlib.md5()
         for k, v in self.job.items():
             # Map the attribute name, skip empty or unmapped values
@@ -606,7 +656,7 @@ class BitsJob:
                 if owner:
                     self.job_dict["Owner"] = owner
 
-            # The files field contains a list of files -- perform attribute mapping and environment variable resolution
+            # The files field contains a list of files -- perform attribute mapping
             elif alias == self.JOB_MAP['files']:
                 files_list = []
                 for file in v:
@@ -624,11 +674,7 @@ class BitsJob:
                         if v1 is None or v1 == 0xFFFFFFFFFFFFFFFF:
                             continue
 
-                        # If this is a file field, resolve and add to the list of files
-                        if k1 in file_fields:
-                            file_dict[t_alias] = os.path.expandvars(v1)
-                        else:
-                            file_dict[t_alias] = v1
+                        file_dict[t_alias] = v1
 
                         # Update the object hash
                         job_hash.update(str(file_dict[t_alias]).encode('utf-8'))
