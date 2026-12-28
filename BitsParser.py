@@ -10,7 +10,9 @@
 # specific language governing permissions and limitations under the License.
 
 
+import io
 import os
+import re
 import sys
 import json
 import struct
@@ -18,8 +20,9 @@ import hashlib
 import argparse
 import datetime
 import traceback
+import unicodedata
 
-from ese.ese import ESENT_DB
+from ese.ese import DamagedTable, ESENT_DB
 
 # On Windows advapi32 will be used to resolve SIDs
 try:
@@ -28,9 +31,11 @@ except Exception:
     pass
 
 import bits
-from bits.const import JOB_DELIMITERS
-from bits.structs import CONTROL, ERROR, FILE, JOB, METADATA
-from construct import Array, Construct, ConstructError, Embedded, Int32ul, Seek, Struct, this
+import bits.carver
+from bits.const import FILE_HEADER, JOB_DELIMITERS, QUEUE_HEADER
+from bits.helpers.fields import FileTime, PascalUtf16
+from bits.structs import CONTROL, ERROR, FILE, JOB, METADATA, QUEUE
+from construct import Array, Construct, ConstructError, Embedded, Int32ul, Int64ul, Struct, this
 
 
 # The library has no job delimiter for Windows XP (NT 5.1)
@@ -54,14 +59,57 @@ class UntilMarker(Construct):
         return stream.read(length)
 
 
-# The library finds a file entry by the first colon, which it takes for the one in "C:\". It steps back from there
-# over the drive letter and the 4-byte length to where the entry starts. In "\\?\C:\" the prefix is in between too.
-# FILE is changed in place because the library's own modules use the same object.
-LONG_PATH_PREFIX = '\\\\?\\'.encode('utf-16-le')
-FILE.subcons[0:2] = [
-    'before_colon' / UntilMarker(b':'),
-    Seek(lambda ctx: -6 - (len(LONG_PATH_PREFIX) if ctx.before_colon[:-2].endswith(LONG_PATH_PREFIX) else 0), whence=1),
-]
+class FileStart(Construct):
+    """
+    Goes to where a file entry starts: at its destination, which has its length in front and is a path with a drive letter or a server.
+    The library looks for the first colon instead, which a server's path doesn't have, and which can be any byte in front of a second file.
+    """
+
+    PATH = re.compile(b'(?=(....)(?:[A-Za-z]\0:|\\\\\0\\\\)\0)', re.DOTALL)
+    # The drive and the volume at the end of an entry look like a path and a server's address
+    ADDRESS = re.compile(rb'[A-Za-z][A-Za-z0-9+.-]*://|\\\\(?!\?\\Volume)')
+
+    @classmethod
+    def find_all(cls, data):
+        """ Yields the positions where a file entry can start """
+        for match in cls.PATH.finditer(data):
+            # The address follows. Without one this is another path, such as the temporary file of an entry that is partly overwritten.
+            address = match.start() + 4 + struct.unpack('<I', match.group(1))[0] * 2
+            if match.start() == 0 or cls.ADDRESS.match(data[address + 4:address + 68].replace(b'\0', b'')):
+                yield match.start()
+
+
+    def _parse(self, stream, context, path):
+        start = stream.tell()
+        for position in self.find_all(stream.read()):
+            stream.seek(start + position)
+            return
+        raise ConstructError('No file entry found')
+
+
+# FILE is changed in place because the library's own modules use the same object
+FILE.subcons[0:2] = [FileStart()]
+# A file record of qmgr.db starts with the destination, so there is nothing to search for
+FILE10 = Struct(*FILE.subcons[1:])
+
+
+def read_files(data, count):
+    """ Reads up to this many file entries of a job in qmgr0.dat or qmgr1.dat. One that is damaged is left out. """
+    files = []
+    end = 0
+    stream = io.BytesIO(data)
+    for start in FileStart.find_all(data):
+        if len(files) >= count:
+            break
+        if start < end:
+            continue
+        stream.seek(start)
+        try:
+            files.append(FILE10.parse_stream(stream))
+        except Exception:
+            continue
+        end = stream.tell()
+    return files
 
 
 # Marks a qmgr0.dat or qmgr1.dat file
@@ -72,17 +120,85 @@ QMGR_SIGNATURE = b'\x13\xf7\x2b\xc8\x40\x99\x12\x4a\x9f\x1a\x3a\xae\xbd\x89\x4e\
 XFER_HEADER = b'\x36\xDA\x56\x77\x6F\x51\x5A\x43\xAC\xAC\x44\xA2\x48\xFF\xF3\x4D'
 
 
+QUEUE.subcons[0] = 'header' / UntilMarker(bytes.fromhex(FILE_HEADER))
+QUEUE.subcons[4] = 'jobs' / UntilMarker(bytes.fromhex(QUEUE_HEADER))
+QUEUE.subcons[6] = 'unknown' / UntilMarker(bytes.fromhex(FILE_HEADER))
 CONTROL.subcons[-1] = 'access_token' / UntilMarker(XFER_HEADER)
 JOB.subcons[3] = 'files' / UntilMarker(XFER_HEADER)
 
 
-# The records of qmgr.db differ from those of the older files, which the library is made for:
-# - A file record starts with the destination, so there is no colon to search for.
-# - An error has a 4-byte code instead of 8. Windows 10 version 1709 still had 8.
-FILE10 = Struct(*FILE.subcons[2:])
+def rcarve_pascal_utf16(data, *fields):
+    """ Reads texts from the end of the data backwards. The same as the library's own function, which reads the rest of the data again at every step. """
+    texts = {}
+    for field in fields:
+        for start in range(len(data) - 4, -1, -2):
+            if start + 4 + int.from_bytes(data[start:start+4], 'little') * 2 <= len(data):
+                texts[field] = PascalUtf16().parse(data[start:])
+                data = data[:start]
+                break
+        else:
+            # The start of this text is overwritten. Take what is left of it.
+            start = len(data)
+            try:
+                while start > 2:
+                    data[start-2:start].replace(b'\0', b'').decode()
+                    start -= 2
+            except UnicodeDecodeError:
+                pass
+            rest = data[start:].replace(b'\0', b'').decode()
+            if rest:
+                texts[field] = rest
+            return texts, None
+    return texts, data
+
+
+bits.carver.rcarve_pascal_utf16 = rcarve_pascal_utf16
+
+
+def carve_sections(data):
+    """ Reads what is left of a job. The same as the library's own function, which tries every byte that follows a damaged file. """
+    job = {}
+    lost_bytes = 0
+    for section in reversed([section for section in data.split(XFER_HEADER) if section.strip(b'\0')]):
+        file_count = int.from_bytes(section[:4], 'little')
+        files = read_files(section[4:], file_count) if file_count * 37 < len(section) else []
+        if files:
+            job.update(file_count=file_count, files=files)
+            continue
+        try:
+            job.update(METADATA.parse(section))
+            continue
+        except (OverflowError, ConstructError):
+            pass
+        remains = bits.carver.deep_carving(section)
+        job.update(remains)
+        if not remains:
+            lost_bytes += len(section)
+    return job, lost_bytes
+
+
+bits.bits.carve_sections = carve_sections
+
+
+class PossibleTime(FileTime):
+    """ A time, or None if there can't be such a one, so that the rest of a damaged record is kept """
+
+    def _decode(self, obj, context):
+        try:
+            return super()._decode(obj, context)
+        except OverflowError:
+            return None
+
+
+# The library's own METADATA stays as it is. Its carving tells by an impossible time that something is not a job's metadata.
+TIME_FIELDS = ('ctime', 'mtime', 'other_time0', 'other_time1', 'other_time2')
+METADATA_FIELDS = [field.name / PossibleTime(Int64ul) if field.name in TIME_FIELDS else field for field in METADATA.subcons]
+JOB.subcons[-1] = Embedded(Struct(*METADATA_FIELDS))
+
+
+# An error in qmgr.db has a 4-byte code instead of 8. Windows 10 version 1709 still had 8.
 ERROR10 = Struct('code' / Int32ul, *ERROR.subcons[1:])
-METADATA10 = Struct(METADATA.subcons[0], 'errors' / Array(this.error_count, ERROR10), *METADATA.subcons[2:])
-JOB10 = Struct(*JOB.subcons[:-1], Embedded(METADATA10))
+JOB10 = Struct(*JOB.subcons[:-1], Embedded(Struct(METADATA_FIELDS[0], 'errors' / Array(this.error_count, ERROR10), *METADATA_FIELDS[2:])))
 JOB10_TYPES = {0: 'download', 1: 'upload', 2: 'upload_reply'}
 
 
@@ -96,6 +212,46 @@ WIN10_JOB_DELIMITERS = [
     b'\xd0\x57\x56\x8f\x2c\x01\x3e\x4e\xad\x2c\xf4\xa5\xd7\x65\x6f\xaf',
     b'\x50\x67\x41\x94\x57\x03\x1d\x46\xa4\xcc\x5d\xd9\x99\x07\x06\xe4'
 ]
+WIN10_JOB_START = re.compile(b'|'.join(re.escape(delimiter) for delimiter in WIN10_JOB_DELIMITERS))
+
+
+# Where a job is from, by age
+DATABASE_REMAINS, LOG, DATABASE = range(3)
+
+
+# What a row of the database has between its GUID and its record. A long record is stored apart, and the row has its number instead.
+ROW_WITH_RECORD = b'\xFE\x00\x01\x04\x00\x01'
+ROW_WITH_NUMBER = re.compile(b'(?=(.{16})\xFE\x00\x01\x04\x00\x05(.{8}))', re.DOTALL)
+# A separate record is cut into parts. In front of each is its key: the record's number and the part's offset. The number has 4 bytes in a database that an older Windows made.
+RECORD_PART_SIZE = 4050
+# A very long one is written in steps of this size, which don't end where a part does
+RECORD_STEP_SIZE = 16384
+RECORD_KEY_SIZES = (12, 8)
+DATABASE_PAGE_SIZE = 16384
+DATABASE_PAGE_HEADER_SIZE = 80
+# The transaction logs consist of blocks. Each starts with a header, which is longer when the block goes on with an entry of the one before.
+LOG_BLOCK_SIZE = 4096
+LOG_HEADER_SIZE = 40
+LOG_CONTINUED = 0x4D
+LOG_CONTINUED_HEADER_SIZE = 43
+
+
+def to_time(filetime):
+    """ Converts a time that Windows stored. Returns None if there is none, or if there can't be such a one. """
+    try:
+        return datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=filetime / 10) if filetime else None
+    except OverflowError:
+        return None
+
+
+def is_plausible(time):
+    """ Tells a job's time from what a damaged or misread record has in its place """
+    return time is not None and 2000 <= time.year < 2100
+
+
+def is_readable(text):
+    """ Checks for characters that are in no path, address or name, as a damaged record has them. A character that isn't visible can be in one, such as a wide space or one that turns the direction of the text around. """
+    return text.isprintable() or not any(unicodedata.category(c) in ('Cc', 'Cs', 'Co', 'Cn') for c in text)
 
 
 class BitsParser:
@@ -113,8 +269,16 @@ class BitsParser:
         self.sid_user_cache = {}
         # The unique jobs of all files by their age (see add_jobs) and hash, written together at the end
         self.jobs = {}
-        # The file entries of all files by their GUID. A job and its files can be in different logs, and a job can be there more than once.
+        # The active file entries of the database by their GUID
+        self.file_entries = {}
+        # The carved file entries of all files, the newest by their GUID. A job and its files can be in different logs, and a job can be there more than once.
         self.all_file_entries = {}
+        # The same for each path, as a list of GUID and entry
+        self.carved_file_entries = {}
+        # The GUIDs of the files that belong to a job
+        self.used_files = set()
+        # The IDs of all jobs, to tell their rows from those of the files
+        self.job_ids = set()
         # Assume files are from Windows 10 by default -- will be verified later
         self.is_win_10 = True
 
@@ -167,24 +331,37 @@ class BitsParser:
     def load_qmgr_jobs(self, file_path):
         """ Processes the given qmgr database file with ANSSI-FR, parses jobs (possibly carves jobs), and returns a list of discovered jobs. """
 
-        jobs = []
         analyzer = bits.Bits.load_file(file_path)
+        jobs = [BitsJob(job, self) for job in BitsParser.parse_qmgr_jobs(analyzer)]
         if self.carve_db_files or self.carve_all_files:
-            for job in analyzer:
-                jobs.append(BitsJob(job, self))
-        else:
-            for job in analyzer.parse():
+            for job in analyzer.carve():
                 jobs.append(BitsJob(job, self))
         return jobs
 
 
-    def load_non_qmgr_jobs(self, file_data):
+    @staticmethod
+    def parse_qmgr_jobs(analyzer):
+        """ Parses the active jobs. The library's own function finds the files of a job by a number that is in some sizes too, and loses these files. """
+        if not analyzer.delimiter:
+            return
+        for job_data in analyzer._bits_data.split(analyzer.delimiter):
+            try:
+                job = dict(JOB.parse(job_data))
+            except Exception:
+                continue
+            job['files'] = read_files(job['files'], job['file_count'])
+            if len(job['files']) < job['file_count']:
+                print(f"Found {len(job['files'])} of the {job['file_count']} files of job {job['job_id']}", file=sys.stderr)
+            yield job
+
+
+    def load_non_qmgr_jobs(self, file_path):
         """ Attempts to "carve" jobs from non-qmgr files (sometimes job remnants can be found in other files) """
 
         jobs = []
         analyzer = bits.Bits()
         # Search for the XFER header and get 2KB of data around it
-        for sample in bits.sample_disk(file_data, XFER_HEADER, 2048):
+        for sample in bits.sample_disk(file_path, XFER_HEADER, 2048):
             analyzer.append_data(sample)
         # Attempt to parse jobs from memory block
         analyzer.guess_info()
@@ -202,23 +379,35 @@ class BitsParser:
                 entry = layout.parse(job_data)
             except Exception:
                 continue
-            times = [name for name in ('ctime', 'mtime') if 2000 <= entry[name].year < 2100]
-            if len(times) == 2 and entry.ctime <= entry.mtime:
+            times = [name for name in ('ctime', 'mtime') if is_plausible(entry[name])]
+            possible = all(entry[name] is not None for name in TIME_FIELDS)
+            if possible and len(times) == 2 and entry.ctime <= entry.mtime:
                 return entry
-            entries.append((len(times), entry))
+            entries.append(((possible, len(times)), entry))
         if not entries:
             raise ValueError('Not a job entry')
 
-        # The record is damaged, or the clock was set back. Take the size that gives more times, without the impossible ones.
+        # The record is damaged, or the clock was set back. Take the size that gives no impossible times, and then the one that gives more sensible ones.
         _, entry = max(entries, key=lambda item: item[0])
         for name in ('ctime', 'mtime'):
-            if not 2000 <= entry[name].year < 2100:
+            if not is_plausible(entry[name]):
                 entry[name] = None
         return entry
 
 
-    def parse_qmgr10_job(self, job_data):
-        """Attempt to parse job data from the Win10 qmgr database"""
+    @staticmethod
+    def read_file_references(job_data):
+        """ Returns the GUIDs of a job's files, and whether some are missing because the data ends before """
+        sections = job_data.split(XFER_HEADER)
+        if len(sections) < 2 or len(sections[1]) < 4:
+            return [], False
+        end = 4 + struct.unpack_from("<L", sections[1])[0] * 16
+        guids = [sections[1][start:start+16] for start in range(4, min(end, len(sections[1]) - 15), 16)]
+        return guids, end > len(sections[1])
+
+
+    def parse_qmgr10_job(self, job_data, size=None):
+        """Attempt to parse job data from the Win10 qmgr database. If only its start is sure to be in one piece, size is how much."""
         # Skip small entires that are not valid
         if len(job_data) < 128:
             return None
@@ -241,29 +430,23 @@ class BitsParser:
                     return None
 
             # The type is the fourth number here, not the first
-            parsed_job['type'] = JOB10_TYPES.get(struct.unpack_from("<L", job_data, 12)[0], parsed_job['type'])
+            parsed_job['type'] = JOB10_TYPES.get(struct.unpack_from("<L", job_data, 12)[0])
+            # The library leaves a number that it has no name for as it is. No job has one, so this is not a job.
+            if not all(isinstance(parsed_job[name], str) for name in ('type', 'priority', 'state')):
+                return None
+
             # Windows reports this time as the job's last change. The one that the library takes for it is when the job was last saved.
+            parsed_job['saved'] = parsed_job.get('mtime')
             times = [parsed_job.get(name) for name in ('ctime', 'other_time0', 'mtime')]
             if all(times) and times == sorted(times):
                 parsed_job['mtime'] = parsed_job['other_time0']
 
-            try:
-                # Following the JOB entry, there are usually XFER refs to FILE GUIDs
-                parsed_job['files'] = []
-                xfer_parts = job_data.split(XFER_HEADER)
-                file_ref_data = xfer_parts[1]
-                num_file_refs = struct.unpack_from("<L", file_ref_data)[0]
-                # Validate the number of file references to avoid expensive parsing failures
-                if 4 + num_file_refs * 16 > len(file_ref_data):
-                    return None
-                for i in range(0, num_file_refs):
-                    # Parse the GUID and attempt to find correlated FILE
-                    cur_guid = file_ref_data[4+i*16:4+(i+1)*16]
-                    file_job = self.file_entries.pop(cur_guid, None) or self.all_file_entries.get(cur_guid)
-                    if file_job:
-                        parsed_job['files'].extend(file_job['files'])
-            except Exception:
-                pass
+            # Following the JOB entry, there are usually XFER refs to FILE GUIDs
+            guids, parsed_job['files_missing'] = self.read_file_references(job_data[:size])
+            file_jobs = {guid: self.file_entries.get(guid) or self.all_file_entries.get(guid) for guid in guids}
+            parsed_job['files_by_guid'] = {guid: file_job['files'][0] for guid, file_job in file_jobs.items() if file_job}
+            parsed_job['files'] = list(parsed_job['files_by_guid'].values())
+            self.used_files.update(parsed_job['files_by_guid'])
 
             # Build a BitsJob for the job entry
             new_job = BitsJob(parsed_job, self)
@@ -273,41 +456,38 @@ class BitsParser:
             return None
 
 
-    def parse_qmgr10_file(self, file_data, suppress_duplicates):
+    def parse_qmgr10_file(self, file_data):
         """Attempt to parse file data from the Win10 qmgr database"""
 
         # Skip small entires that are not valid
         if len(file_data) < 256:
             return None
-        try:
-            # Because it can be expensive to parse a FILE structure if the data is not valid,
-            # do a simple check to see if the filename length is valid. The file of an upload has a time in front of it.
-            for start in (0, 8):
+
+        # The file of an upload has a time in front of it
+        for start in (0, 8):
+            try:
+                # Because it can be expensive to parse a FILE structure if the data is not valid,
+                # do a simple check to see if the filename length is valid.
                 filename_length = struct.unpack_from("<L", file_data, start)[0]
-                if 0 < filename_length and start + 4 + filename_length * 2 <= len(file_data):
-                    break
-            else:
-                return None
-            file_data = file_data[start:]
+                if not filename_length or start + 4 + filename_length * 2 > len(file_data):
+                    continue
 
-            # Parse the FILE
-            parsed_file = FILE10.parse(file_data)
+                # Parse the FILE
+                parsed_file = FILE10.parse(file_data[start:])
+            except Exception:
+                continue
+
             # A record that is partly overwritten can have anything there. One of the two names is enough to keep it.
-            if parsed_file.dest_fn[1:2] != ':' and not parsed_file.dest_fn.startswith('\\\\') and '://' not in parsed_file.src_fn:
-                return None
+            if parsed_file.dest_fn[1:2] == ':' or parsed_file.dest_fn.startswith('\\\\') or '://' in parsed_file.src_fn:
+                # Build the entry of a job that has only this file
+                cur_job = {'files': [parsed_file]}
 
-            # Build a BitsJob for the file entry (set entry as files list)
-            cur_job = {}
-            cur_job['files'] = [parsed_file]
-
-            # There is usually a timestamp 29 bytes into the file structure, which appears to correlate to creation time
-            filetime = struct.unpack_from("<Q", file_data, parsed_file.offset + 29)[0]
-            if filetime != 0:
-                cur_job['ctime'] = datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=(filetime / 10))
-
-            return cur_job
-        except Exception:
-            return None
+                # There is usually a timestamp 29 bytes into the file structure, which appears to correlate to creation time
+                time_offset = start + parsed_file.offset + 29
+                if time_offset + 8 <= len(file_data):
+                    cur_job['ctime'] = to_time(struct.unpack_from("<Q", file_data, time_offset)[0])
+                return cur_job
+        return None
 
 
     @staticmethod
@@ -340,86 +520,220 @@ class BitsParser:
                 pass
 
 
+    def read_qmgr10_rows(self, ese, table_name):
+        """ Returns the GUID and the record of each row of a table. If some can't be read, the others still are, and the exit code reports it. """
+        rows = []
+        errors = []
+        try:
+            table = ese.openTable(table_name)
+            if table is None:
+                raise DamagedTable('Not found')
+            while True:
+                try:
+                    row = ese.getNextRow(table)
+                    if row is None:
+                        break
+                    if row.get(b'Id') and row.get(b'Blob'):
+                        rows.append((row[b'Id'], row[b'Blob'][16:]))
+                except DamagedTable:
+                    raise
+                except Exception:
+                    errors.append(traceback.format_exc())
+        except Exception:
+            errors.append(traceback.format_exc())
+        if errors:
+            print(f'{len(errors)} errors reading the table {table_name}, the last: {errors[-1]}', file=sys.stderr)
+            self.failed = True
+        return rows
+
+
     def load_qmgr10_db(self, file_data):
         """Loads the qmgr.db and attempts to enumerate the Jobs and Files tables to parse records"""
         jobs = []
-        self.file_entries = {}
 
         # Parse the database
         ese = ESENT_DB(file_data)
 
         # Enumerate files, store file entries to file_entries mapping
-        files_table = ese.openTable("Files")
-        while True:
-            file_record = ese.getNextRow(files_table)
-            if file_record is None:
-                break
-            guid = file_record.get(b'Id')
-            new_job = self.parse_qmgr10_file(file_record.get(b'Blob', b'')[16:], False)
-            if guid and new_job:
+        for guid, file_data in self.read_qmgr10_rows(ese, "Files"):
+            new_job = self.parse_qmgr10_file(file_data)
+            if new_job:
                 self.file_entries[guid] = new_job
 
         # Enumerate jobs (and correlate to files)
-        jobs_table = ese.openTable("Jobs")
-        while True:
-            job_record = ese.getNextRow(jobs_table)
-            if job_record is None:
-                break
-            guid = job_record.get(b'Id')
-            job_data = job_record.get(b'Blob', b'')[16:]
+        for _, job_data in self.read_qmgr10_rows(ese, "Jobs"):
             # An upload has one more header in front of the one that every job has
             if job_data[:16] in WIN10_JOB_DELIMITERS:
                 job_data = job_data[16:]
             new_job = self.parse_qmgr10_job(job_data)
-            if guid and new_job:
+            if new_job:
                 jobs.append(new_job)
 
         # If any file records were not correlated to JOBs just add them as their own jobs
         for guid, file_job in self.file_entries.items():
-            jobs.append(BitsJob(file_job, self))
+            if guid not in self.used_files:
+                jobs.append(BitsJob(file_job, self))
 
+        self.file_entries = {}
         return jobs
 
 
-    def carve_qmgr10_file_entries(self, file_data):
-        """ Attempts to carve file entries from a qmgr database file, returns them by their GUID """
-        file_entries = {}
+    @staticmethod
+    def join_log_blocks(file_data):
+        """ Returns the entries of a transaction log, from the oldest to the newest, without the headers of the blocks that they are spread over """
+        blocks = []
+        generation = 0
+        for number in range(0, (len(file_data) + LOG_BLOCK_SIZE - 1) // LOG_BLOCK_SIZE):
+            block = file_data[number*LOG_BLOCK_SIZE:(number+1)*LOG_BLOCK_SIZE]
+            # The header has the block's own number, so that it can be told from one that was never written
+            if number and len(block) > LOG_CONTINUED_HEADER_SIZE and struct.unpack_from('<H', block, 10)[0] == number:
+                generation = struct.unpack_from('<I', block, 12)[0]
+                block = block[LOG_CONTINUED_HEADER_SIZE if block[LOG_HEADER_SIZE] == LOG_CONTINUED else LOG_HEADER_SIZE:]
+            blocks.append((generation, block))
+        # A log is written over an old one, which leaves the end of that one after its own
+        blocks.sort(key=lambda item: item[0])
+        return b''.join(block for _, block in blocks)
+
+
+    @staticmethod
+    def read_log_part(entries, position, key_size):
+        """ Returns the part of a separate record that starts here in the entries of a log, or nothing """
+        # In front of the key are the sizes of its two halves and of the part
+        own_size, common_size, size = struct.unpack_from('<HHH', entries, position - key_size - 6)
+        return entries[position:position+size] if own_size + common_size == key_size else b''
+
+
+    @staticmethod
+    def read_log_record(entries, position):
+        """ Returns the number and the data of the separate record that starts here in the entries of a log, and where its last part ends, or None three times """
+        if position < 32 or entries[position-4:position] != bytes(4):
+            return None, None, None
+        for key_size in RECORD_KEY_SIZES:
+            record = BitsParser.read_log_part(entries, position, key_size)
+            if not record:
+                continue
+            number = entries[position-key_size:position-4]
+            end = position + len(record)
+            while True:
+                last_size = len(record) % RECORD_PART_SIZE
+                if not last_size:
+                    # The numbers are used again, so a new record with this one ends the search
+                    for match in re.compile(re.escape(number) + b'(?:' + re.escape(struct.pack('>I', len(record))) + b'|\0{4})').finditer(entries, end):
+                        start = match.end()
+                        part = BitsParser.read_log_part(entries, start, key_size)
+                        if part:
+                            break
+                    else:
+                        break
+                    if match.group().endswith(bytes(4)):
+                        break
+                elif len(record) % RECORD_STEP_SIZE == 0:
+                    # The next step first writes the last part again, with more data. In front are its new size, the old one, and the new one again.
+                    old_part = record[-last_size:]
+                    match = re.compile(b'(..)' + re.escape(struct.pack('<H', last_size)) + rb'\1' + re.escape(old_part), re.DOTALL).search(entries, end)
+                    if not match:
+                        break
+                    start = match.start() + 6
+                    part = entries[start:start+struct.unpack('<H', match.group(1))[0]]
+                    if not last_size < len(part) <= RECORD_PART_SIZE:
+                        break
+                    record = record[:-last_size]
+                else:
+                    break
+                record += part
+                end = start + len(part)
+            return number, record, end
+        return None, None, None
+
+
+    @staticmethod
+    def read_database_number(file_data, position):
+        """ Returns the number of the separate record that starts here in a database, or None """
+        page_start = position - position % DATABASE_PAGE_SIZE
+        for own_size in range(1, max(RECORD_KEY_SIZES) + 1):
+            if position - page_start < own_size + 4 or struct.unpack_from('<H', file_data, position - own_size - 2)[0] & 0x1FFF != own_size:
+                continue
+            key = file_data[position-own_size:position]
+            if own_size not in RECORD_KEY_SIZES:
+                # The keys of a page have their first bytes in common, and these are there only once, as the page's first value
+                common_size = struct.unpack_from('<H', file_data, position - own_size - 4)[0] & 0x1FFF
+                if own_size + common_size not in RECORD_KEY_SIZES or page_start + DATABASE_PAGE_SIZE > len(file_data):
+                    continue
+                value_start = struct.unpack_from('<H', file_data, page_start + DATABASE_PAGE_SIZE - 2)[0] & 0x7FFF
+                key = file_data[page_start+DATABASE_PAGE_HEADER_SIZE+value_start:][:common_size] + key
+            if key.endswith(bytes(4)):
+                return key[:-4]
+        return None
+
+
+    def carve_qmgr10_file_entries(self, file_data, is_database):
+        """ Attempts to carve file entries from a database or from the entries of a log. Returns a list of their GUIDs and the entries, with None for the GUID when it is unknown. """
+        file_entries = []
+        # Where the separate records are in this list, by their number
+        separate = {}
         cur_offset = file_data.find(WIN10_FILE_DELIMITER)
-        while cur_offset > 0:
-            next_offset = file_data.find(WIN10_FILE_DELIMITER, cur_offset+len(WIN10_FILE_DELIMITER))
-            if next_offset > 0:
-                file_job = self.parse_qmgr10_file(file_data[cur_offset+16:next_offset], True)
-            else:
-                file_job = self.parse_qmgr10_file(file_data[cur_offset+16:], True)
-            if file_job:
+        while cur_offset >= 0:
+            next_offset = file_data.find(WIN10_FILE_DELIMITER, cur_offset+16)
+            guid = number = record = None
+            if cur_offset >= 22 and file_data[cur_offset-6:cur_offset] == ROW_WITH_RECORD:
                 guid = file_data[cur_offset-22:cur_offset-6]
-                file_entries[guid] = file_job
+            elif is_database:
+                number = self.read_database_number(file_data, cur_offset)
+            else:
+                number, record, _ = self.read_log_record(file_data, cur_offset)
+            if not record:
+                record = file_data[cur_offset:next_offset if next_offset > 0 else len(file_data)]
+
+            file_job = self.parse_qmgr10_file(record[16:])
+            if file_job:
+                if number:
+                    separate.setdefault(number, []).append((cur_offset, len(file_entries)))
+                file_entries.append((guid, file_job))
             cur_offset = next_offset
+
+        rows = {}
+        for row in ROW_WITH_NUMBER.finditer(file_data):
+            guid, number = row.groups()
+            key = number[::-1] if number[::-1] in separate else number[3::-1]
+            # The row of a job has a number too, for a record of its own table. Its GUID is the job's ID.
+            if key in separate and guid not in self.job_ids:
+                rows.setdefault(key, []).append((row.start(), guid))
+        for number, places in rows.items():
+            records = separate[number]
+            # The numbers are used again. In a database, where the records are in no order, one that was used for more than one file tells nothing.
+            if is_database and (len({guid for _, guid in places}) > 1 or len({file_entries[index][1]['files'][0].dest_fn for _, index in records}) > 1):
+                continue
+            for position, guid in places:
+                # A log has the record in front of its row
+                indexes = [index for start, index in records if is_database or start < position]
+                if indexes:
+                    file_entries[indexes[-1]] = (guid, file_entries[indexes[-1]][1])
         return file_entries
 
 
-    def carve_qmgr10_records(self, file_data):
-        """ Attempts to carve jobs from a qmgr database file using expected file and job GUIDs"""
+    def carve_qmgr10_records(self, file_data, is_database):
+        """ Attempts to carve jobs from a database or from the entries of a log, using expected job GUIDs """
         jobs = []
-        self.file_entries = self.carve_qmgr10_file_entries(file_data)
-
-        # Carve jobs from the database (note that there are multiple potential job delimiters)
-        for job_delimiter in WIN10_JOB_DELIMITERS:
-            carved_jobs = file_data.split(job_delimiter)
-            if len(carved_jobs) == 1:
+        # A record also ends with the GUID that it starts with, and that of an upload has another in front, so what was read is skipped
+        end = 0
+        for match in WIN10_JOB_START.finditer(file_data):
+            if match.start() < end:
                 continue
-            for i in range(1, len(carved_jobs)):
-                new_job = self.parse_qmgr10_job(carved_jobs[i])
-                if new_job:
-                    new_job.job_dict['Carved'] = True
-                    jobs.append(new_job)
-
-        # If any file records were not correlated to JOBs just add them as their own jobs
-        for guid, carved_job in self.file_entries.items():
-            file_job = BitsJob(carved_job, self)
-            file_job.job_dict['Carved'] = True
-            jobs.append(file_job)
-
+            record = record_end = None
+            if not is_database:
+                _, record, record_end = self.read_log_record(file_data, match.start())
+            # Without a size, only as much as one part has is sure to be in one piece
+            size = len(record) if record else RECORD_PART_SIZE
+            end = match.start() + min(size, RECORD_PART_SIZE) if record else end
+            # Such a record goes up to the next one, as its last part can be further on
+            next_match = WIN10_JOB_START.search(file_data, record_end or match.end())
+            record = (record or match.group()) + file_data[record_end or match.end():next_match.start() if next_match else len(file_data)]
+            start = 32 if record[16:32] in WIN10_JOB_DELIMITERS else 16
+            job_data = record[start:]
+            new_job = self.parse_qmgr10_job(job_data, size - start)
+            if new_job:
+                new_job.job_dict['Carved'] = True
+                jobs.append(new_job)
         return jobs
 
 
@@ -432,7 +746,7 @@ class BitsParser:
         # Carve deleted job and file entires if requested
         jobs = []
         if self.carve_db_files or self.carve_all_files:
-            jobs.extend(self.carve_qmgr10_records(file_data))
+            jobs.extend(self.carve_qmgr10_records(file_data, True))
 
         # Parse active job and file records in the database. They go last, as the newest.
         try:
@@ -453,15 +767,46 @@ class BitsParser:
 
             job.job_dict['SourceFile'] = os.path.basename(file_path)
             # What a database has left of a job is older than the logs, as changes are written to these first. Its active jobs are the newest.
-            age = 1 if not is_database else 0 if job.is_carved() else 2
-            self.jobs.pop((age, job.hash), None)
-            self.jobs[(age, job.hash)] = job.job_dict
+            job.age = LOG if not is_database else DATABASE_REMAINS if job.is_carved() else DATABASE
+            self.jobs.pop((job.age, job.hash), None)
+            self.jobs[(job.age, job.hash)] = job
+
+
+    @staticmethod
+    def find_newest(entries):
+        """
+        Returns the newest of a job's entries, which are ordered by age. In the logs that is the last one, whatever its time is, as the clock can be set back.
+        Between these and the databases, the time that the job was saved tells it: a database that was not closed can miss what is in the logs, and of qmgr0.dat and qmgr1.dat either can be the newer one.
+        """
+        never = datetime.datetime.min
+        candidates = [(job.saved or never, job) for job in entries if job.age != LOG]
+        logged = [job for job in entries if job.age == LOG]
+        if logged:
+            candidates.append((next((job.saved for job in reversed(logged) if job.saved), never), logged[-1]))
+        return max(reversed(candidates), key=lambda item: (item[0], item[1].age))[1]
+
+
+    def sort_jobs(self):
+        """ Returns the jobs of all files so that the last entry of each job is its newest. Only that one lists the files that an older entry has too. """
+        jobs = [self.jobs[key] for key in sorted(self.jobs, key=lambda key: key[0])]
+        entries_by_id = {}
+        for job in jobs:
+            if 'JobId' in job.job_dict:
+                entries_by_id.setdefault(job.job_dict['JobId'], []).append(job)
+        newest = {job_id: BitsParser.find_newest(entries) for job_id, entries in entries_by_id.items()}
+        jobs.sort(key=lambda job: newest.get(job.job_dict.get('JobId')) is job)
+
+        for job_id, entries in entries_by_id.items():
+            newest[job_id].add_missing_files(entries)
+            for job in entries:
+                if job is not newest[job_id] and job.job_dict.get('Files') == newest[job_id].job_dict.get('Files'):
+                    job.job_dict.pop('Files', None)
+        return jobs
 
 
     def output_jobs(self):
         """ Writes the jobs of all files as one JSON document, to the output file if there is one and otherwise to stdout """
-        jobs = [self.jobs[key] for key in sorted(self.jobs, key=lambda key: key[0])]
-        document = json.dumps({"jobs": jobs}, indent=4)
+        document = json.dumps({"jobs": [job.job_dict for job in self.sort_jobs()]}, indent=4)
         if self.out_file:
             with open(self.out_file, "w") as f:
                 print(document, file=f)
@@ -495,9 +840,9 @@ class BitsParser:
                 # Try to "carve" jobs if the file is not a qmgr database (and carving is enabled)
                 if self.carve_all_files:
                     if self.is_win_10:
-                        jobs = self.carve_qmgr10_records(file_data)
+                        jobs = self.carve_qmgr10_records(BitsParser.join_log_blocks(file_data), False)
                     else:
-                        jobs = self.load_non_qmgr_jobs(file_data)
+                        jobs = self.load_non_qmgr_jobs(file_path)
 
             self.add_jobs(file_path, jobs)
 
@@ -531,21 +876,71 @@ class BitsParser:
             self.collect_file_entries(paths)
         for path in paths:
             self.process_file(path, named_directly)
+        self.add_files_without_job()
 
         # Without output, the caller can tell that nothing could be read
         if self.jobs or not self.failed:
             self.output_jobs()
 
 
-    def collect_file_entries(self, paths):
-        """ Carves the file entries of all files. It goes before the jobs, so that a job finds its files wherever they are. """
+    def read_queue_files(self, paths):
+        """ Yields the path of each file, whether it is a database, and its data or its entries """
         for path in paths:
             try:
                 with open(path, "rb") as f:
-                    self.all_file_entries.update(self.carve_qmgr10_file_entries(f.read()))
+                    file_data = f.read()
             except Exception:
                 # process_file reports it
-                pass
+                continue
+            is_database = BitsParser.is_qmgr10_database(file_data)
+            yield path, is_database, file_data if is_database else BitsParser.join_log_blocks(file_data)
+
+
+    def collect_file_entries(self, paths):
+        """ Carves the file entries of all files. It goes before the jobs, so that a job finds its files wherever they are. """
+        for _, _, file_data in self.read_queue_files(paths):
+            self.job_ids.update(file_data[match.end()+16:match.end()+32] for match in WIN10_JOB_START.finditer(file_data))
+
+        # The files that have each destination, by their GUID, as they were last
+        files_by_destination = {}
+        # The logs after the database, as these have what changed last. Only edbtmp.log is older.
+        paths = sorted(paths, key=lambda path: (os.path.basename(path).lower() != 'edbtmp.log', not BitsParser.has_database_name(path)))
+        for path, is_database, file_data in self.read_queue_files(paths):
+            entries = []
+            for guid, file_job in self.carve_qmgr10_file_entries(file_data, is_database):
+                file = file_job['files'][0]
+                files = files_by_destination.setdefault(file.dest_fn, {})
+                if not guid and not is_database:
+                    guid = BitsParser.find_changed_file(files, file)
+                if guid:
+                    files[guid] = file
+                    self.all_file_entries[guid] = file_job
+                entries.append((guid, file_job))
+            if is_database or self.carve_all_files:
+                self.carved_file_entries[path] = entries
+
+
+    @staticmethod
+    def find_changed_file(files, changed):
+        """ Returns the GUID of the file that a changed entry in a log is for, or None. The log doesn't have it, only the new entry. files are those with the same destination. """
+        same = [guid for guid, file in files.items() if file.tmp_fn and file.tmp_fn == changed.tmp_fn]
+        if same:
+            return same[-1]
+        # The temporary file is not there from the start, and not at the end
+        if len(files) == 1:
+            (guid, file), = files.items()
+            if file.src_fn == changed.src_fn and not (file.tmp_fn and changed.tmp_fn):
+                return guid
+        return None
+
+
+    def add_files_without_job(self):
+        """ Adds the carved file entries that no job has as their own jobs """
+        for path, entries in self.carved_file_entries.items():
+            jobs = [BitsJob(file_job, self) for guid, file_job in entries if guid not in self.used_files]
+            for job in jobs:
+                job.job_dict['Carved'] = True
+            self.add_jobs(path, jobs)
 
 
 class BitsJob:
@@ -586,6 +981,9 @@ class BitsJob:
         self.job = job
         self.bits_parser = bits_parser
         self.hash = None
+        # When the job was last saved, to tell its newest entry. A time that is still to come is from a damaged record.
+        saved = job.get('saved') or job.get('mtime')
+        self.saved = saved if is_plausible(saved) and saved < datetime.datetime.utcnow() + datetime.timedelta(days=1) else None
 
         self.job_dict = {}
         if bits_parser.carve_db_files or bits_parser.carve_all_files:
@@ -598,7 +996,7 @@ class BitsJob:
         """ Returns True if the job contains at least one "useful" field (discards useless "carved" entries) and the ctime field exists """
         useful_fields = ['SourceURL', 'DestFile', 'TmpFile', 'JobId', 'JobState', 'CommandExecuted', 'CommandArguments']
 
-        if not cur_dict:
+        if cur_dict is None:
             cur_dict = self.job_dict
 
         for k, v in cur_dict.items():
@@ -619,11 +1017,11 @@ class BitsJob:
 
     @staticmethod
     def escape(input_str):
-        """ Simple escape function to eliminating non-printable characters from strings """
-        if not isinstance(input_str, str) or input_str.isprintable():
+        """ Simple escape function to eliminating control characters and the like from strings """
+        if not isinstance(input_str, str) or is_readable(input_str):
             return input_str
         # A null ends the text, so in a damaged record what follows is not part of it
-        return ''.join(c for c in input_str.split('\0')[0] if c.isprintable() or c in '\r\n\t')
+        return ''.join(c for c in input_str.split('\0')[0] if is_readable(c) or c in '\r\n\t')
 
 
     def parse(self):
@@ -638,16 +1036,16 @@ class BitsJob:
             alias = self.JOB_MAP.get(k)
             if not alias:
                 continue
-            elif not v or str(v).strip() == '':
+            elif not v or isinstance(v, str) and not v.strip():
                 continue
+
+            # The library's name for this state has a typo
+            elif k == 'state' and v == 'acknowleged':
+                self.job_dict[alias] = 'acknowledged'
 
             # Convert timestamps into normal isoformat
             elif isinstance(v, datetime.datetime):
                 self.job_dict[alias] = v.replace(microsecond=0).isoformat() + 'Z'
-
-            # Convert boolean values to lowercase
-            elif isinstance(v, bool):
-                self.job_dict[alias] = str(v).lower()
 
             # If this is a SID, convert to username and set owner
             elif alias == self.JOB_MAP['sid']:
@@ -658,29 +1056,7 @@ class BitsJob:
 
             # The files field contains a list of files -- perform attribute mapping
             elif alias == self.JOB_MAP['files']:
-                files_list = []
-                for file in v:
-                    file_dict = {}
-                    for k1, v1 in file.items():
-
-                        # Map the transaction attribute name, skip empty, unmapped, or invalid values
-                        t_alias = self.FILE_MAP.get(k1)
-                        if not t_alias:
-                            continue
-                        elif v1 is None or str(v1).strip() == '' or not str(v1).isprintable():
-                            continue
-
-                        # Skip certain invalid values (if there is no value or if the value is -1 (DWORD64))
-                        if v1 is None or v1 == 0xFFFFFFFFFFFFFFFF:
-                            continue
-
-                        file_dict[t_alias] = v1
-
-                        # Update the object hash
-                        job_hash.update(str(file_dict[t_alias]).encode('utf-8'))
-                    files_list.append(file_dict)
-
-                self.job_dict['Files'] = files_list
+                self.job_dict[alias] = [self.convert_file(file) for file in v]
             else:
                 self.job_dict[alias] = v
 
@@ -688,10 +1064,36 @@ class BitsJob:
             self.job_dict[alias] = self.escape(self.job_dict[alias])
 
             # Update the object hash
-            if type(v) is not 'Dict':
-                job_hash.update(str(v).encode('utf-8'))
+            job_hash.update(str(self.job_dict[alias]).encode('utf-8', 'backslashreplace'))
 
         self.hash = job_hash.hexdigest()
+
+
+    def add_missing_files(self, entries):
+        """ Adds the files that this entry of a job is missing, because its list was cut off, from the job's other entries """
+        if self.job.get('files_missing'):
+            files = {guid: file for job in entries for guid, file in job.job.get('files_by_guid', {}).items()}
+            files.update(self.job['files_by_guid'])
+            if files:
+                self.job_dict['Files'] = [self.convert_file(file) for file in files.values()]
+
+
+    def convert_file(self, file):
+        """ Performs the attribute mapping for a file entry. It is done once, as every copy of a job has the same entries. """
+        if 'converted' not in file:
+            file_dict = {}
+            for k, v in file.items():
+                # Map the transaction attribute name, skip empty, unmapped, or invalid values
+                alias = self.FILE_MAP.get(k)
+                if not alias or v is None or str(v).strip() == '' or not is_readable(str(v)):
+                    continue
+
+                # Skip a size that no file has. Windows stores -1 for one that it doesn't know.
+                if isinstance(v, int) and v >= 1 << 63:
+                    continue
+                file_dict[alias] = v
+            file['converted'] = file_dict
+        return file['converted']
 
 
 if __name__ == '__main__':

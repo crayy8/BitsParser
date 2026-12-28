@@ -26,13 +26,25 @@ Work happens on `master`. Upstream is
   destination path starts with `\\?\`. `BitsParser.py` corrects that.
 - **A whole directory in one run.** Upstream writes the output once per file,
   so with `-o` only the last file's jobs were left. The fork writes the jobs of
-  all files once, so that a job's last entry has its latest state: first what the
-  database has left of deleted or changed jobs, then the logs from the oldest to
-  the newest, then the jobs that are active in the database. `SourceFile` names the
-  file an entry was found in.
-- **Jobs matched with files across logs.** With `--carveall`, a job gets its
-  files even when they are in another log, and so does every copy of a job, not
-  only the first.
+  all files once, and the last entry of a job is its newest. The logs are read from
+  the oldest to the newest. The time a job was last saved tells whether these or the
+  database are newer. Without one, the order is: what the database has left of deleted
+  or changed jobs, the logs, and the jobs that are active in the database.
+  `SourceFile` names the file an entry was found in.
+- **`Files` once per job.** An older entry of a job has no `Files` when they are
+  the same as those of the job's last entry. In a busy queue the output is much
+  smaller that way.
+- **Jobs matched with files.** With `--carveall`, a job gets its files even when
+  they are in another log, and so does every copy of a job, not only the first.
+  In the logs this includes files with a long address, which are stored apart from
+  their row, and jobs whose record goes over several blocks. What the database has
+  left of such a file is only given to a job when it can't be another one's. If not,
+  it is an entry of its own. A file has the address that Windows itself reports, which
+  is the final one after a redirect.
+- **Several files per job in `qmgr0.dat`.** The library looks for the start of
+  each file in a way that skips files with some sizes, and any that goes to a
+  server's share. `BitsParser.py` reads them one after the other, and goes on behind
+  one that is damaged.
 - **Uploads and jobs with errors in `qmgr.db`.** Upstream takes every job for a
   download, misses the files of an upload, and gives a job that has an error no
   times or wrong ones, as the records are not quite like those of `qmgr0.dat`.
@@ -40,10 +52,16 @@ Work happens on `master`. Upstream is
   job's last change. Upstream gives the time the job was last saved.
 - **Values as they are.** A `%NAME%` in a path stays, where upstream fills in the
   variable of the machine running BitsParser. A text that has a control character
-  keeps its accented and non-Latin letters.
-- **Jobs of a damaged database.** With carving, the jobs that can still be found
-  are written when the database's own index can't be read.
-- **Faster.** A search in the library that compared byte by byte is replaced.
+  keeps its accented and non-Latin letters. A path that has a character without a
+  shape of its own, such as one that turns the text around it, is kept with it. A
+  size that Windows doesn't know, which it stores as -1, is left out. The state is
+  `acknowledged`, without the library's typo.
+- **Damaged databases.** With carving, the jobs that can still be found are written
+  when the database's own index can't be read. Pages that lead back to themselves no
+  longer keep BitsParser running forever, and one time that is impossible no longer
+  costs the rest of the record. A record with a type, priority or state that there
+  isn't is not a job.
+- **Faster.** Searches in the library that went byte by byte are replaced.
   Reading a directory takes 1 to 3 seconds instead of 15 to 30.
 - **`--no-sid-lookup`.** Writes only `OwnerSID`, without resolving it against
   the accounts of the machine running BitsParser. Cyber Triage passes it. The
