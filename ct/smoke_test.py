@@ -306,6 +306,11 @@ def check_directory(exe, directory):
             "qmgr0.dat": old(0, destination), "qmgr.db": database(),
             "edb00001.log": log_file(JOB_RECORD + job_entry(JOB_ID, 0, [file_id], saved=CREATED)), "edb.log": log_file(suspended),
         }, 1, [(JOB_ID, "queued", [], "edb00001.log"), (JOB_ID, "queued", files, "qmgr0.dat"), (JOB_ID, "suspended", [], "edb.log")]),
+        # The database has the same entry twice, and only the first one was saved after the one in the log
+        ("log and a database that was saved before and after it", {
+            "qmgr.db": database(*([(None, JOB_RECORD + job_entry(JOB_ID, 0, [file_id], saved=saved))] for saved in (CREATED + DAY, CREATED))),
+            "edb.log": log_file(JOB_RECORD + job_entry(JOB_ID, 3, [file_id])),
+        }, 1, [(JOB_ID, "suspended", [], "edb.log"), (JOB_ID, "queued", [], "qmgr.db")]),
         # The list of files is overwritten in the newest entry
         ("logs with an entry that ends in front of its files", {
             "edb00001.log": log_file(file_row(file_id, file_entry(destination)), JOB_RECORD + job_entry(JOB_ID, 0, [file_id])),
@@ -363,6 +368,10 @@ def check_matching(exe, directory):
         ("changed files", {
             "qmgr.db": database([(None, file_row(file_a, file_entry(destination, "http://example.com/old")))]),
             "edb.log": log_file(separate_record(1, record), job_a),
+        }, 1, [(JOB_ID, "suspended", only_a, "edb.log")]),
+        ("changed files with another name of the database", {
+            "host_qmgr.db": database([(None, file_row(file_a, file_entry(destination, "http://example.com/old")))]),
+            "edb00001.log": log_file(separate_record(1, record)), "edb.log": log_file(job_a),
         }, 1, [(JOB_ID, "suspended", only_a, "edb.log")]),
         # With no temporary file yet, the address is needed as well
         ("changed files without a temporary file", {"edb.log": log_file(

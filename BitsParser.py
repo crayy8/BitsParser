@@ -325,6 +325,11 @@ class BitsParser:
         return os.path.basename(file_path).lower() in ('qmgr.db', 'qmgr0.dat', 'qmgr1.dat')
 
 
+    def is_database(self, file_path):
+        """ Checks if the file is a BITS database by what was found in it, or by its name if it is too damaged for that """
+        return file_path in self.databases or BitsParser.has_database_name(file_path)
+
+
     def age_order(name):
         """ Sort key for the files of a queue directory, from the oldest jobs to the newest: edbtmp.log (a used log that is kept to be written again), edb00001.log and up, edb.log, and the databases, with the format that Windows 10 changed to last """
         name = name.lower()
@@ -771,7 +776,7 @@ class BitsParser:
 
     def add_jobs(self, file_path, jobs):
         """ Adds the jobs of one file to the output. A job that is already there moves to the end. """
-        is_database = file_path in self.databases or BitsParser.has_database_name(file_path)
+        is_database = self.is_database(file_path)
         for job in jobs:
             # Skip incomplete carved jobs as they do not contain useful info
             if job.is_carved() and not job.is_useful_for_analysis():
@@ -780,8 +785,12 @@ class BitsParser:
             job.job_dict['SourceFile'] = os.path.basename(file_path)
             # What a database has left of a job is older than the logs, as changes are written to these first. Its active jobs are the newest.
             job.age = LOG if not is_database else DATABASE_REMAINS if job.is_carved() else DATABASE
-            self.jobs.pop((job.age, job.hash), None)
-            self.jobs[(job.age, job.hash)] = job
+            key = (job.age, job.hash)
+            same = self.jobs.pop(key, None)
+            # A database can have the same entry more than once, in any order. The time of the one that was saved last counts.
+            if same and is_database and same.saved and (not job.saved or same.saved > job.saved):
+                job = same
+            self.jobs[key] = job
 
 
     @staticmethod
@@ -916,13 +925,15 @@ class BitsParser:
 
     def collect_file_entries(self, paths):
         """ Carves the file entries of all files. It goes before the jobs, so that a job finds its files wherever they are. """
-        for _, _, file_data in self.read_queue_files(paths):
+        for path, is_database, file_data in self.read_queue_files(paths):
+            if is_database:
+                self.databases.add(path)
             self.job_ids.update(file_data[match.end()+16:match.end()+32] for match in WIN10_JOB_START.finditer(file_data))
 
         # The files that have each destination, by their GUID, as they were last
         files_by_destination = {}
         # The logs after the database, as these have what changed last. Only edbtmp.log is older.
-        paths = sorted(paths, key=lambda path: (os.path.basename(path).lower() != 'edbtmp.log', not BitsParser.has_database_name(path)))
+        paths = sorted(paths, key=lambda path: (os.path.basename(path).lower() != 'edbtmp.log', not self.is_database(path)))
         for path, is_database, file_data in self.read_queue_files(paths):
             entries = []
             for guid, file_job in self.carve_qmgr10_file_entries(file_data, is_database):
