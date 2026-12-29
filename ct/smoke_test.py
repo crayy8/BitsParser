@@ -474,7 +474,7 @@ def check_long_records(exe, directory):
 
 def check_old_files(exe, directory):
     """Parses an old database with jobs that have several files, some of them damaged. Returns what is wrong with the results."""
-    other_job_id, damaged_job_id = JOB_ID.replace("0f0e", "1f1e"), JOB_ID.replace("0f0e", "2f2e")
+    other_job_id, damaged_job_id, finished_job_id = (JOB_ID.replace("0f0e", part) for part in ("1f1e", "2f2e", "3f3e"))
     # The library takes the numbers of files for these sizes
     files = [
         ("C:\\Temp\\1.bin", SOURCE_URL, 800, 800),
@@ -490,8 +490,13 @@ def check_old_files(exe, directory):
         job_entry(other_job_id, 0, [file_entry(*files[0])], expires=(1 << 64) - 1),
         # The length of the first name is overwritten in two of them
         job_entry(damaged_job_id, 3, [b"\xff" * 4 + file_entry(*files[0])[4:], file_entry(*files[1]), b"\xff" * 4 + file_entry(*files[0])[4:], *(file_entry(*file) for file in files[2:])]),
+        # A finished job has no temporary file, and the first file of a list can have a time in front of it
+        job_entry(finished_job_id, 7, [struct.pack("<Q", CREATED) + file_entry(*files[3], temporary="")]),
     )}
-    expected = [(JOB_ID, "transferred", files), (other_job_id, "queued", files[:1]), (damaged_job_id, "suspended", files[1:])]
+    expected = [
+        (JOB_ID, "transferred", files), (other_job_id, "queued", files[:1]), (damaged_job_id, "suspended", files[1:]),
+        (finished_job_id, "acknowledged", files[3:4]),
+    ]
 
     exit_code, jobs, output = parse_directory(exe, directory, "old files", contents)
     found = [

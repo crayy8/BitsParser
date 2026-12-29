@@ -68,6 +68,7 @@ class FileStart(Construct):
     PATH = re.compile(b'(?=(....)(?:[A-Za-z]\0:|\\\\\0\\\\)\0)', re.DOTALL)
     # The drive and the volume at the end of an entry look like a path and a server's address
     ADDRESS = re.compile(rb'[A-Za-z][A-Za-z0-9+.-]*://|\\\\(?!\?\\Volume)')
+    NO_NAME = b'\1\0\0\0\0\0'
 
     @classmethod
     def find_all(cls, data):
@@ -75,10 +76,12 @@ class FileStart(Construct):
         for match in cls.PATH.finditer(data):
             # The address follows. Without one this is another path, such as the temporary file of an entry that is partly overwritten.
             address = match.start() + 4 + struct.unpack('<I', match.group(1))[0] * 2
-            # The source can be a local path too, and then the temporary file follows it.
+            # The source can be a local path too, and then the temporary file follows it. Its name is empty when the job is finished.
             local = cls.PATH.match(data, address)
-            temporary = address + 4 + struct.unpack('<I', local.group(1))[0] * 2 if local else None
-            if match.start() == 0 or local and cls.PATH.match(data, temporary) or cls.ADDRESS.match(data[address + 4:address + 68].replace(b'\0', b'')):
+            if local:
+                temporary = address + 4 + struct.unpack('<I', local.group(1))[0] * 2
+                local = cls.PATH.match(data, temporary) or data.startswith(cls.NO_NAME, temporary)
+            if match.start() == 0 or local or cls.ADDRESS.match(data[address + 4:address + 68].replace(b'\0', b'')):
                 yield match.start()
 
 
