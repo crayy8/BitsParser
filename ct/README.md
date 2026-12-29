@@ -40,7 +40,7 @@ Work happens on `master`. Upstream is
   their row, and jobs whose record goes over several blocks. What the database has
   left of such a file is only given to a job when it can't be another one's. If not,
   it is an entry of its own. A file has the address that Windows itself reports, which
-  is the final one after a redirect.
+  is the final one after a redirect. `OtherURLs` lists the others that were found for it.
 - **Several files per job in `qmgr0.dat`.** The library looks for the start of
   each file in a way that skips files with some sizes, and any that goes to a
   server's share. `BitsParser.py` reads them one after the other, and goes on behind

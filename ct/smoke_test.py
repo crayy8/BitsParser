@@ -264,13 +264,19 @@ def check_directory(exe, directory):
     delimiter = bytes.fromhex(OLD_DATABASES[1][2])
     # The library only finds the ID of such a job when none of its texts is empty, and when the ID, like Windows' own, doesn't look like a time
     old_job_id = JOB_ID.replace("-0908-", "-4908-")
-    old_active, old_remnant = (
+    old_active, old_remnant, old_late_remnant = (
         job_entry(old_job_id, state, [file_entry(destination)], description="d", command="c", arguments="a", saved=saved)
-        for state, saved in ((6, CREATED + MINUTE), (0, CREATED))
+        for state, saved in ((6, CREATED + MINUTE), (0, CREATED), (0, CREATED + DAY))
     )
 
+    def with_remnant(entry):
+        return old_database(16, OLD_DATABASES[1][2], old_active) + delimiter + entry + delimiter
+
+    def with_remnant_expected(name):
+        return [(old_job_id, "queued", [], name), (old_job_id, "transferred", files, name)]
+
     # Without the end of the record there are no times, so only the order of the logs tells which entry is the newest
-    queued, suspended = (JOB_RECORD + job_entry(JOB_ID, state, [file_id]).split(TRANSFER_MARKER)[0] + TRANSFER_MARKER for state in (0, 3))
+    queued, suspended = (JOB_RECORD + job_entry(JOB_ID, state, [file_id], description="Without its end").split(TRANSFER_MARKER)[0] + TRANSFER_MARKER for state in (0, 3))
     cases = (
         ("logs", logs, 0, logs_expected),
         # The jobs in the logs are not lost when the database is unreadable, and the exit code still reports it
@@ -290,8 +296,19 @@ def check_directory(exe, directory):
         # Windows writes them in turn
         ("old databases with the first one newer", {"qmgr0.dat": old(6, destination, CREATED + MINUTE), "qmgr1.dat": old(0, destination)}, 0,
          [(JOB_ID, "queued", [], "qmgr1.dat"), (JOB_ID, "transferred", files, "qmgr0.dat")]),
-        ("old database with what is left of an older entry", {"qmgr0.dat": old_database(16, OLD_DATABASES[1][2], old_active) + delimiter + old_remnant + delimiter}, 0,
-         [(old_job_id, "queued", [], "qmgr0.dat"), (old_job_id, "transferred", files, "qmgr0.dat")]),
+        ("old database with what is left of an older entry", {"qmgr0.dat": with_remnant(old_remnant)}, 0, with_remnant_expected("qmgr0.dat")),
+        ("old database from before and after the clock was set back", {"qmgr0.dat": with_remnant(old_late_remnant)}, 0, with_remnant_expected("qmgr0.dat")),
+        ("old database with another name", {"host_qmgr0.dat": with_remnant(old_remnant)}, 0, with_remnant_expected("host_qmgr0.dat")),
+        # The first log has the entry that is in the database too. The newest one, of which only the start is there, has no time.
+        ("logs that go on after an active entry of the database", {
+            "qmgr0.dat": old(0, destination), "qmgr.db": database(),
+            "edb00001.log": log_file(JOB_RECORD + job_entry(JOB_ID, 0, [file_id], saved=CREATED)), "edb.log": log_file(suspended),
+        }, 1, [(JOB_ID, "queued", [], "edb00001.log"), (JOB_ID, "queued", files, "qmgr0.dat"), (JOB_ID, "suspended", [], "edb.log")]),
+        # The list of files is overwritten in the newest entry
+        ("logs with an entry that ends in front of its files", {
+            "edb00001.log": log_file(file_row(file_id, file_entry(destination)), JOB_RECORD + job_entry(JOB_ID, 0, [file_id])),
+            "edb.log": log_file(suspended + JOB_RECORD + job_entry(other_job_id, 0, [file_id])),
+        }, 0, [(JOB_ID, "queued", [], "edb00001.log"), (JOB_ID, "suspended", files, "edb.log"), (other_job_id, "queued", files, "edb.log")]),
     )
     return check_cases(exe, directory, cases)
 
@@ -313,7 +330,8 @@ def check_matching(exe, directory):
     # A record's key is its number and the part's offset. The number has 4 bytes in a database that an older Windows made.
     key, old_key = struct.pack(">QI", 1, 0), struct.pack(">II", 1, 0)
     # A very long list of files, of which the first, the last, and one that is in the part that is written twice are there
-    many_files = [struct.pack("<QQ", 9, number) for number in range(1500)]
+    # Their GUIDs consist of digits, which must not be read as a part of the pattern that the next step is searched with
+    many_files = [b"%016d" % number for number in range(1500)]
     long_job = job_entry(JOB_ID, 0, many_files)
     listed = [f"C:\\Temp\\{number}.bin" for number in (0, 1000, 1499)]
     rows = [file_row(many_files[number], file_entry(path)) for number, path in zip((0, 1000, 1499), listed)]
@@ -433,18 +451,19 @@ def check_long_records(exe, directory):
         + separate_record(9, JOB_RECORD + job_entry(JOB_ID, 6, [first_file, long_file], command=command))
         + bytes(100)
     )
+    redirected = ("C:\\Temp\\1.bin", "http://example.com/new", ["http://example.com/old"])
     # The rest of an older log, which this one was written over, still has the job from before
     blocks = log_blocks(1, 5, entries)
     contents = {"edb.log": bytes(4096) + blocks + log_blocks(1 + len(blocks) // 4096, 4, JOB_RECORD + job_entry(JOB_ID, 0, [first_file]))}
     expected = [
-        (JOB_ID, "queued", None, [("C:\\Temp\\1.bin", "http://example.com/new")]),
-        (None, None, None, [("C:\\Temp\\3.bin", SOURCE_URL)]),
-        (JOB_ID, "transferred", command, [("C:\\Temp\\1.bin", "http://example.com/new"), ("C:\\Temp\\2.bin", address)]),
+        (JOB_ID, "queued", None, [redirected]),
+        (None, None, None, [("C:\\Temp\\3.bin", SOURCE_URL, None)]),
+        (JOB_ID, "transferred", command, [redirected, ("C:\\Temp\\2.bin", address, None)]),
     ]
 
     exit_code, jobs, output = parse_directory(exe, directory, "long records", contents)
     found = [
-        (*job, fields(files or [], "DestFile", "SourceURL"))
+        (*job, fields(files or [], "DestFile", "SourceURL", "OtherURLs"))
         for *job, files in fields(jobs, "JobId", "JobState", "CommandExecuted", "Files")
     ]
     print(f"long records: exit code {exit_code}, {len(found)} jobs, as expected: {found == expected}")
@@ -461,13 +480,16 @@ def check_old_files(exe, directory):
         ("C:\\Temp\\1.bin", SOURCE_URL, 800, 800),
         ("\\\\server\\share\\2.bin", SOURCE_URL, 0x3A, 0x3A00),
         ("\\\\?\\C:\\Temp\\3.bin", "\\\\server\\share\\3.bin", 5, 200000),
+        # Copied from a path on the same machine
+        ("C:\\Temp\\4.exe", "C:\\Windows\\System32\\cmd.exe", 5, 5),
+        ("C:\\Temp\\5.bin", SOURCE_URL, 5, 5),
     ]
     contents = {"qmgr0.dat": old_database(
         24, OLD_DATABASES[3][2],
         job_entry(JOB_ID, 6, [file_entry(*file) for file in files]),
         job_entry(other_job_id, 0, [file_entry(*files[0])], expires=(1 << 64) - 1),
         # The length of the first name is overwritten in two of them
-        job_entry(damaged_job_id, 3, [b"\xff" * 4 + file_entry(*files[0])[4:], file_entry(*files[1]), b"\xff" * 4 + file_entry(*files[0])[4:], file_entry(*files[2])]),
+        job_entry(damaged_job_id, 3, [b"\xff" * 4 + file_entry(*files[0])[4:], file_entry(*files[1]), b"\xff" * 4 + file_entry(*files[0])[4:], *(file_entry(*file) for file in files[2:])]),
     )}
     expected = [(JOB_ID, "transferred", files), (other_job_id, "queued", files[:1]), (damaged_job_id, "suspended", files[1:])]
 

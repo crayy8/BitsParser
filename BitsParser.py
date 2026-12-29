@@ -75,7 +75,10 @@ class FileStart(Construct):
         for match in cls.PATH.finditer(data):
             # The address follows. Without one this is another path, such as the temporary file of an entry that is partly overwritten.
             address = match.start() + 4 + struct.unpack('<I', match.group(1))[0] * 2
-            if match.start() == 0 or cls.ADDRESS.match(data[address + 4:address + 68].replace(b'\0', b'')):
+            # The source can be a local path too, and then the temporary file follows it.
+            local = cls.PATH.match(data, address)
+            temporary = address + 4 + struct.unpack('<I', local.group(1))[0] * 2 if local else None
+            if match.start() == 0 or local and cls.PATH.match(data, temporary) or cls.ADDRESS.match(data[address + 4:address + 68].replace(b'\0', b'')):
                 yield match.start()
 
 
@@ -113,7 +116,7 @@ def read_files(data, count):
 
 
 # Marks a qmgr0.dat or qmgr1.dat file
-QMGR_SIGNATURE = b'\x13\xf7\x2b\xc8\x40\x99\x12\x4a\x9f\x1a\x3a\xae\xbd\x89\x4e\xea'
+QMGR_SIGNATURE = bytes.fromhex(FILE_HEADER)
 
 
 # XFER_HEADER defined as bytes
@@ -236,14 +239,6 @@ LOG_CONTINUED = 0x4D
 LOG_CONTINUED_HEADER_SIZE = 43
 
 
-def to_time(filetime):
-    """ Converts a time that Windows stored. Returns None if there is none, or if there can't be such a one. """
-    try:
-        return datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=filetime / 10) if filetime else None
-    except OverflowError:
-        return None
-
-
 def is_plausible(time):
     """ Tells a job's time from what a damaged or misread record has in its place """
     return time is not None and 2000 <= time.year < 2100
@@ -275,6 +270,8 @@ class BitsParser:
         self.all_file_entries = {}
         # The same for each path, as a list of GUID and entry
         self.carved_file_entries = {}
+        # The addresses that each file had, by its GUID and destination, as a dictionary to keep their order
+        self.addresses = {}
         # The GUIDs of the files that belong to a job
         self.used_files = set()
         # The IDs of all jobs, to tell their rows from those of the files
@@ -332,10 +329,11 @@ class BitsParser:
         """ Processes the given qmgr database file with ANSSI-FR, parses jobs (possibly carves jobs), and returns a list of discovered jobs. """
 
         analyzer = bits.Bits.load_file(file_path)
-        jobs = [BitsJob(job, self) for job in BitsParser.parse_qmgr_jobs(analyzer)]
+        jobs = []
         if self.carve_db_files or self.carve_all_files:
-            for job in analyzer.carve():
-                jobs.append(BitsJob(job, self))
+            jobs.extend(BitsJob(job, self) for job in analyzer.carve())
+        # The active jobs go last, as the newest
+        jobs.extend(BitsJob(job, self) for job in BitsParser.parse_qmgr_jobs(analyzer))
         return jobs
 
 
@@ -400,7 +398,7 @@ class BitsParser:
         """ Returns the GUIDs of a job's files, and whether some are missing because the data ends before """
         sections = job_data.split(XFER_HEADER)
         if len(sections) < 2 or len(sections[1]) < 4:
-            return [], False
+            return [], True
         end = 4 + struct.unpack_from("<L", sections[1])[0] * 16
         guids = [sections[1][start:start+16] for start in range(4, min(end, len(sections[1]) - 15), 16)]
         return guids, end > len(sections[1])
@@ -445,6 +443,11 @@ class BitsParser:
             guids, parsed_job['files_missing'] = self.read_file_references(job_data[:size])
             file_jobs = {guid: self.file_entries.get(guid) or self.all_file_entries.get(guid) for guid in guids}
             parsed_job['files_by_guid'] = {guid: file_job['files'][0] for guid, file_job in file_jobs.items() if file_job}
+            parsed_job['files_missing'] |= len(parsed_job['files_by_guid']) < len(file_jobs)
+            for guid, file in parsed_job['files_by_guid'].items():
+                other_addresses = [address for address in self.addresses.get((guid, file.dest_fn), ()) if address != file.src_fn]
+                if other_addresses:
+                    file['other_src_fns'] = other_addresses
             parsed_job['files'] = list(parsed_job['files_by_guid'].values())
             self.used_files.update(parsed_job['files_by_guid'])
 
@@ -484,8 +487,8 @@ class BitsParser:
 
                 # There is usually a timestamp 29 bytes into the file structure, which appears to correlate to creation time
                 time_offset = start + parsed_file.offset + 29
-                if time_offset + 8 <= len(file_data):
-                    cur_job['ctime'] = to_time(struct.unpack_from("<Q", file_data, time_offset)[0])
+                if time_offset + 8 <= len(file_data) and any(file_data[time_offset:time_offset+8]):
+                    cur_job['ctime'] = PossibleTime(Int64ul).parse(file_data[time_offset:])
                 return cur_job
         return None
 
@@ -630,11 +633,11 @@ class BitsParser:
                 elif len(record) % RECORD_STEP_SIZE == 0:
                     # The next step first writes the last part again, with more data. In front are its new size, the old one, and the new one again.
                     old_part = record[-last_size:]
-                    match = re.compile(b'(..)' + re.escape(struct.pack('<H', last_size)) + rb'\1' + re.escape(old_part), re.DOTALL).search(entries, end)
+                    match = re.compile(b'(?P<size>..)' + re.escape(struct.pack('<H', last_size)) + b'(?P=size)' + re.escape(old_part), re.DOTALL).search(entries, end)
                     if not match:
                         break
                     start = match.start() + 6
-                    part = entries[start:start+struct.unpack('<H', match.group(1))[0]]
+                    part = entries[start:start+struct.unpack('<H', match.group('size'))[0]]
                     if not last_size < len(part) <= RECORD_PART_SIZE:
                         break
                     record = record[:-last_size]
@@ -779,11 +782,15 @@ class BitsParser:
         Between these and the databases, the time that the job was saved tells it: a database that was not closed can miss what is in the logs, and of qmgr0.dat and qmgr1.dat either can be the newer one.
         """
         never = datetime.datetime.min
-        candidates = [(job.saved or never, job) for job in entries if job.age != LOG]
+        active = [job for job in entries if job.age == DATABASE]
+        candidates = [(job.saved or never, job.age, job) for job in active or entries if job.age != LOG]
         logged = [job for job in entries if job.age == LOG]
         if logged:
-            candidates.append((next((job.saved for job in reversed(logged) if job.saved), never), logged[-1]))
-        return max(reversed(candidates), key=lambda item: (item[0], item[1].age))[1]
+            saved = next((job.saved for job in reversed(logged) if job.saved), never)
+            # An entry without a time that follows the one that the database has is newer than that
+            follows = saved != never and not logged[-1].saved
+            candidates.append((saved, DATABASE + 1 if follows else LOG, logged[-1]))
+        return max(reversed(candidates), key=lambda item: item[:2])[2]
 
 
     def sort_jobs(self):
@@ -915,6 +922,8 @@ class BitsParser:
                 if guid:
                     files[guid] = file
                     self.all_file_entries[guid] = file_job
+                    if file.src_fn.strip() and is_readable(file.src_fn):
+                        self.addresses.setdefault((guid, file.dest_fn), {})[file.src_fn] = True
                 entries.append((guid, file_job))
             if is_database or self.carve_all_files:
                 self.carved_file_entries[path] = entries
@@ -951,6 +960,7 @@ class BitsJob:
     # Mappings between types returned by ANSSI-FR library and our output fields
     FILE_MAP = dict(
         src_fn="SourceURL",
+        other_src_fns="OtherURLs",
         dest_fn="DestFile",
         tmp_fn="TmpFile",
         download_size="DownloadByteSize",
