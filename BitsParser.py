@@ -219,6 +219,7 @@ WIN10_JOB_DELIMITERS = [
     b'\x50\x67\x41\x94\x57\x03\x1d\x46\xa4\xcc\x5d\xd9\x99\x07\x06\xe4'
 ]
 WIN10_JOB_START = re.compile(b'|'.join(re.escape(delimiter) for delimiter in WIN10_JOB_DELIMITERS))
+WIN10_RECORD_START = re.compile(b'|'.join(re.escape(delimiter) for delimiter in (*WIN10_JOB_DELIMITERS, WIN10_FILE_DELIMITER)))
 
 
 # Where a job is from, by age
@@ -275,6 +276,8 @@ class BitsParser:
         self.carved_file_entries = {}
         # The addresses that each file had, by its GUID and destination, as a dictionary to keep their order
         self.addresses = {}
+        # The files that are databases by what is in them, whatever their name is
+        self.databases = set()
         # The GUIDs of the files that belong to a job
         self.used_files = set()
         # The IDs of all jobs, to tell their rows from those of the files
@@ -635,8 +638,11 @@ class BitsParser:
                         break
                 elif len(record) % RECORD_STEP_SIZE == 0:
                     # The next step first writes the last part again, with more data. In front are its new size, the old one, and the new one again.
+                    # It comes before any other record. A later one of the same job can have the same data there.
                     old_part = record[-last_size:]
-                    match = re.compile(b'(?P<size>..)' + re.escape(struct.pack('<H', last_size)) + b'(?P=size)' + re.escape(old_part), re.DOTALL).search(entries, end)
+                    next_record = WIN10_RECORD_START.search(entries, end)
+                    match = re.compile(b'(?P<size>..)' + re.escape(struct.pack('<H', last_size)) + b'(?P=size)' + re.escape(old_part), re.DOTALL).search(
+                        entries, end, next_record.start() if next_record else len(entries))
                     if not match:
                         break
                     start = match.start() + 6
@@ -765,7 +771,7 @@ class BitsParser:
 
     def add_jobs(self, file_path, jobs):
         """ Adds the jobs of one file to the output. A job that is already there moves to the end. """
-        is_database = BitsParser.has_database_name(file_path)
+        is_database = file_path in self.databases or BitsParser.has_database_name(file_path)
         for job in jobs:
             # Skip incomplete carved jobs as they do not contain useful info
             if job.is_carved() and not job.is_useful_for_analysis():
@@ -837,8 +843,10 @@ class BitsParser:
             # Parse as a qmgr database (support old and Win10 formats)
             jobs = []
             if BitsParser.is_qmgr_database(file_data):
+                self.databases.add(file_path)
                 jobs = self.load_qmgr_jobs(file_path)
             elif BitsParser.is_qmgr10_database(file_data):
+                self.databases.add(file_path)
                 jobs = self.load_qmgr10_jobs(file_data)
 
             else:

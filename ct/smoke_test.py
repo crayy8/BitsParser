@@ -283,6 +283,8 @@ def check_directory(exe, directory):
         ("logs and a damaged database", {**logs, "qmgr.db": bytes(65536)}, 1, logs_expected),
         # What such a database has left of a job is still found, and is older than what the logs have
         ("logs and a database without an index", {**logs, "qmgr.db": remnant(CREATED)}, 1, [(JOB_ID, "suspended", [], "qmgr.db")] + logs_expected),
+        ("a log and a database with another name", {"edb00001.log": logs["edb.log"], "host_qmgr.db": remnant(CREATED)}, 1,
+         [(JOB_ID, "suspended", [], "host_qmgr.db"), (JOB_ID, "transferred", [], "edb00001.log")]),
         # A time that is still to come is not one that the job was saved at
         ("logs and a database with a damaged time", {**logs, "qmgr.db": remnant(CREATED + 25000 * DAY)}, 1, [(JOB_ID, "suspended", [], "qmgr.db")] + logs_expected),
         ("logs from before and after the clock was set back", {
@@ -353,6 +355,10 @@ def check_matching(exe, directory):
             (None, None, [(other_destination, SOURCE_URL)], "edb.log"),
             (JOB_ID, "transferred", all_listed, "edb.log"),
         ]),
+        # The rest of the first record is not there. The next one has the same number and files, but it is not the rest.
+        ("very long list of files without its end", {"edb.log": log_file(
+            *rows, separate_record(5, (JOB_RECORD + long_job)[:RECORD_STEP_SIZE]), separate_record(5, JOB_RECORD + job_entry(JOB_ID, 6, many_files)),
+        )}, 0, [(JOB_ID, "queued", all_listed[:2], "edb.log"), (JOB_ID, "transferred", all_listed, "edb.log")]),
         # A changed file has no GUID. It is the same one if the temporary file is, wherever it was redirected to.
         ("changed files", {
             "qmgr.db": database([(None, file_row(file_a, file_entry(destination, "http://example.com/old")))]),

@@ -29,7 +29,9 @@ Work happens on `master`. Upstream is
   all files once, and the last entry of a job is its newest. The logs are read from
   the oldest to the newest. The time a job was last saved tells whether these or the
   database are newer. Without one, the order is: what the database has left of deleted
-  or changed jobs, the logs, and the jobs that are active in the database.
+  or changed jobs, the logs, and the jobs that are active in the database. What the
+  database has left of a job that is active in it is always older than that, even with
+  a later time.
   `SourceFile` names the file an entry was found in.
 - **`Files` once per job.** An older entry of a job has no `Files` when they are
   the same as those of the job's last entry. In a busy queue the output is much
@@ -68,7 +70,9 @@ Work happens on `master`. Upstream is
   lookup only works on Windows. On Linux, without this option, each SID prints
   a warning to stderr.
 - **Failure exit code.** Exits 1 when a file named by `-i`, or a database in a
-  directory, is not a recognized BITS database or cannot be parsed. The jobs that
+  directory, is not a recognized BITS database or cannot be parsed. With
+  `--carveall`, a file named by `-i` that isn't a database, such as a log, is only
+  carved, and that is no failure unless it has a database's name. The jobs that
   were found anyway, by carving or in other files, are still written. Without any,
   there is no output file. Cyber Triage reports that exit code as a host analysis
   issue.
